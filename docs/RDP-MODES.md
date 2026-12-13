@@ -16,7 +16,7 @@ same ROM gives hardware numbers from a flashcart).
 Notes:
 
 - **FILL triangles work**: any triangle command (no shade/texture/Z coefficients) rasterizes
-  with the fill color; verified in kestrel64 SoftRDP and parallel-rdp (bench final frame:
+  with the fill color; verified in kestrel64 SoftRDP and gpuRDP (bench final frame:
   star of FILL triangles). Sub-pixel edges are honored. Good for flat geometry, shadows
   under objects, UI, polygon "flat shading" when the color changes rarely.
 - **Changing the FILL color needs SYNC_PIPE** (libdragon autosync) — 50 GCLK each. PRIM color
@@ -29,7 +29,7 @@ Notes:
   pixel × (1 − a), cycle 1 = pass-through) with `K64_CC_2C_TEX_SHADE` / `K64_CC_2C_SHADE`
   (cycle 0 = the equation, alpha without the shade since it holds the fog factor; cycle 1 =
   COMB). The shade alpha comes from kgfx FOG (docs/KGFX.md). The cycle-0 blend runs without
-  FORCE_BLEND on hardware and prdp; kestrel64 SoftRDP skips it (reported).
+  FORCE_BLEND on hardware and gpuRDP; kestrel64 SoftRDP skips it (reported).
 
 ## Measured (kestrel64, model) and caveats
 
@@ -198,7 +198,7 @@ nothing copied):
   hardware. Crash page: DPC stuck mid-buffer on a run of tiny FILL triangles (~3 lines high,
   one with an inverted XM/XH first span), DPC_STATUS 0x760 (cmd/pipe busy, start_gclk 0). The
   same scene without the FILL modes runs; FILL again → hang. Demo 45 showed only its text on HW
-  (no FILL triangle drawn), so no FILL triangle is known to work on hardware. Emulators (kestrel64, parallel-rdp) do not
+  (no FILL triangle drawn), so no FILL triangle is known to work on hardware. Emulators (kestrel64 SoftRDP, gpuRDP) do not
   reproduce it. SDK fix: `K64_RM_FLAT` = 1-cycle + `K64_CC_PRIM` (`SET_PRIM_COLOR` per colour,
   no sync); FILL stays for rectangles. **Open idea (later)**: FILL is ~4x faster for flat
   geometry; first check on HW whether any FILL triangle draws at all (one big triangle), then
@@ -220,7 +220,7 @@ check these two against the oracle; the FILL left-major deadlock is not modelled
 
 kestrel64 session answer (2026-10-23, its docs/GAPS.md "Triangulos en ciclo FILL"): real HW
 computes FILL spans in 64-bit words and leaves partial-byte writes at span edges; SoftRDP draws
-the exact geometric span and parallel-rdp does not model it either. Undefined behaviour, no
+the exact geometric span and gpuRDP does not model it either. Undefined behaviour, no
 commercial game uses it, not planned in the emulator. So FILL triangle edges (and COPY texel
 stepping inside a 4-px group) on HW are unknown until tested on a console: keep FILL geometry for
 far/small objects where an edge pixel does not matter; FILL rects are exact on both.

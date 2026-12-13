@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """RSP microcode profile of a ROM running in kestrel64 (local dev helper).
 
-    prof_rsp.py rom.z64 build/ucode/kgfx.lst [--warmup 3] [--secs 5 | --fields N] [--top 40] [--prdp] [--timing]
+    prof_rsp.py rom.z64 build/ucode/kgfx.lst [--warmup 3] [--secs 5 | --fields N] [--top 40] [--timing]
 
 Launches kestrel64 with its telemetry server on a private port, lets the ROM warm up,
 samples the RSP per IMEM instruction (kestrel64 `prof.*`), then prints the time per
@@ -17,10 +17,11 @@ VI fields, then profiles exactly N fields (`frame.advance`), so demos whose scen
 of the frame number give the same numbers on every run (A/B of ucode changes at ~0.1%).
 """
 import argparse, json, os, shutil, socket, struct, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import k64env  # noqa: optional local defaults (env var wins)
 
 EXE = (os.environ.get('KESTREL_EXE') or shutil.which('kestrel64')
        or sys.exit('kestrel64 not found: put it on PATH or set KESTREL_EXE=/path/to/kestrel64'))
-EXE_PRDP = os.environ.get('KESTREL_EXE_PRDP', EXE)    # build with the GPU RDP backend, if different
 
 
 class Tel:
@@ -102,7 +103,6 @@ def main():
     ap.add_argument('--secs', type=float, default=5)
     ap.add_argument('--top', type=int, default=40)
     ap.add_argument('--port', type=int, default=9130)
-    ap.add_argument('--prdp', action='store_true')
     ap.add_argument('--timing', action='store_true')
     ap.add_argument('--pad', help='player-1 buttons held during the run, e.g. cright')
     ap.add_argument('--save', help='write the raw profile (JSON) to this file')
@@ -120,8 +120,6 @@ def main():
         return report(a, d)
     env = dict(os.environ, KESTREL_AUDIO='0')
     exe = EXE
-    if a.prdp:
-        exe, env['KESTREL_GPURDP'] = EXE_PRDP, '1'
     if a.timing:
         env['KESTREL_RSP_TIMING'] = '1'
     argv = [exe, a.rom, '--port', str(a.port)] + ([] if a.fields else ['--run'])

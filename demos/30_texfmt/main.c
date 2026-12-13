@@ -31,7 +31,7 @@ static u32 fails;
 
 static u32 x5(u32 c) { return c << 3 | c >> 2; }
 static s32 sext9(s32 v) { return (s32)((u32)v << 23) >> 23; }
-// Combiner pass-through of a 9-bit filter output (parallel-rdp combiner.h/clamping.h).
+// Combiner pass-through of a 9-bit filter output (RDP combiner/clamping).
 static u32 cc_clamp(s32 v) {
   v = sext9(sext9(v - 0x80) + 0x80 - 0x80) + 0x80;
   return v < 0 ? 0 : v > 255 ? 255 : (u32)v;

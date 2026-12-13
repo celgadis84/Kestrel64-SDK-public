@@ -97,8 +97,7 @@ tools read:
 | `K64_LLVM_DIR` | folder with `clang`, `ld.lld`, `llvm-objcopy`, `llvm-nm` when they are not on `PATH` (also a CMake `-D` variable) |
 | `K64_GCC_BIN` | GCC driver: a path on Linux/macOS, a path inside WSL on Windows (default `mips64-elf-gcc`) |
 | `K64_WSL_DISTRO` | Windows only: WSL distro that holds the GCC toolchain (default `Ubuntu`) |
-| `KESTREL_EXE` | emulator executable used by `tools/run_kestrel.sh`, `tools/prof_*.py`, `tools/test/*` (default: `kestrel64` on `PATH`) |
-| `KESTREL_EXE_PRDP` | optional second emulator build (GPU RDP backend) for `prof_rsp.py` / `run_kestrel.sh ... prdp` |
+| `KESTREL_EXE` | `kestrel64.exe` (GPU build, gpuRDP) used by `tools/run_kestrel.sh`, `tools/prof_*.py`, `tools/test/*` (default: `kestrel64` on `PATH`); `KESTREL_GPURDP=0` selects SoftRDP |
 | `KESTREL_PADPY` | `prof_cpu.py --steps` only: path to the emulator's `pad.py` input script |
 | `PYTHON` | interpreter used by `tools/run_kestrel.sh` (default `python`) |
 | `MSYS2_ROOT` | not read by any tool; the demo design notes use it to name the MSYS2 install folder |

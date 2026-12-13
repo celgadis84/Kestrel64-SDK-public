@@ -4,6 +4,15 @@
 # A ROM passes when its debug log has a PASS and no FAIL before the instruction cap
 # (K64_TEST_INSN, default 1.5e9, about 16 emulated seconds). Exit code = number of failures.
 # Needs the ROMs built (ninja -C <build-dir>) and kestrel64 (KESTREL_EXE, see run_kestrel.sh).
+_K64D=$(cd "$(dirname "$0")" && pwd)
+_K64D=$(cd "$(dirname "$0")" && pwd)
+for _f in "$_K64D"/../../local_paths.env "$_K64D"/../../*/local_paths.env; do
+  [ -f "$_f" ] || continue
+  while IFS='=' read -r _k _v; do
+    case $_k in ''|'#'*) continue ;; esac
+    eval "[ -n \"\${$_k}\" ] || export $_k=\"\$_v\""
+  done < "$_f"
+done
 SDK=$(cd "$(dirname "$0")/../.." && pwd)
 BUILD=${1:-$SDK/build}
 [ $# -gt 0 ] && shift

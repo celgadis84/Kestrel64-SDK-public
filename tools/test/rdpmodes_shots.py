@@ -7,6 +7,8 @@ Runs in parallel (own telemetry port each, only own PIDs are killed), writes out
 a contact sheet with all modes (thumbnails 160x120) so that one look is enough.
 """
 import argparse, os, shutil, subprocess, sys, time
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+import k64env  # noqa: optional local defaults (env var wins)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 EXE = (os.environ.get("KESTREL_EXE") or shutil.which("kestrel64")

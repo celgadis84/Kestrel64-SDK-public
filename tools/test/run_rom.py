@@ -9,6 +9,8 @@ Prints: exit state, wall time, whether the last framebuffer is non-black (and th
 fraction), and the ISViewer lines that match --grep (default '^\\[').
 """
 import argparse, os, re, shutil, subprocess, sys, time
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+import k64env  # noqa: optional local defaults (env var wins)
 
 EXE = (os.environ.get("KESTREL_EXE") or shutil.which("kestrel64")
        or sys.exit("kestrel64 not found: put it on PATH or set KESTREL_EXE=/path/to/kestrel64"))
@@ -36,15 +38,12 @@ def main():
     ap.add_argument("--grep", default=r"^\[")
     ap.add_argument("--lines", type=int, default=60)
     ap.add_argument("--png", default=None)
-    ap.add_argument("--prdp", action="store_true")
     a = ap.parse_args()
     out = a.out or os.path.splitext(a.rom)[0] + "_dump.bmp"
     if os.path.exists(out):
         os.remove(out)
     env = dict(os.environ)
     env.update(KESTREL_THREADS="0", KESTREL_FBDUMP=out, KESTREL_MAXINSN=a.maxinsn, KESTREL_AUDIO="0")
-    if a.prdp:
-        env["KESTREL_GPURDP"] = "1"
     if a.movie:
         env["KESTREL_MOVIE_PLAY"] = a.movie
     t0 = time.time()

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Per-scene RCP load of a ROM in kestrel64, for A/B comparisons (local dev helper).
 
-    ab_stats.py rom.z64 [rom2.z64 ...] [--warmup 3] [--fields 120] [--prdp] [--timing]
+    ab_stats.py rom.z64 [rom2.z64 ...] [--warmup 3] [--fields 120] [--timing]
 
 For each ROM: start kestrel64 paused on a private telemetry port, advance --warmup x 60
 VI fields, reset the `rdp.stats` window, advance exactly --fields fields and print the
@@ -10,7 +10,7 @@ frame count. The emulator is stopped by PID.
 """
 import argparse, os, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(__file__))
-from prof_rsp import Tel, EXE, EXE_PRDP
+from prof_rsp import Tel, EXE
 
 KEYS = ('msPerFlip', 'rdpBusyPct', 'rspRunPct', 'rspPollPct', 'cpuIdlePct', 'tris', 'gclk')
 
@@ -27,8 +27,6 @@ def flat(d):
 def measure(a, rom):
     env = dict(os.environ, KESTREL_AUDIO='0')
     exe = EXE
-    if a.prdp:
-        exe, env['KESTREL_GPURDP'] = EXE_PRDP, '1'
     if a.timing:
         env['KESTREL_RSP_TIMING'] = '1'
     proc = subprocess.Popen([exe, rom, '--port', str(a.port)], env=env,
@@ -61,7 +59,6 @@ def main():
     p.add_argument('--warmup', type=float, default=3)
     p.add_argument('--fields', type=int, default=120)
     p.add_argument('--port', type=int, default=9133)
-    p.add_argument('--prdp', action='store_true')
     p.add_argument('--timing', action='store_true')
     p.add_argument('--pad', help='player-1 buttons held during the run, e.g. cright')
     p.add_argument('--raw', action='store_true', help='print every rdp.stats field')

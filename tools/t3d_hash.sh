@@ -14,6 +14,15 @@ while [ $# -gt 0 ]; do
     *) break ;;
   esac
 done
+# optional local defaults: <sdk>/*/local_paths.env (KEY=VALUE); an environment variable wins
+_K64D=$(cd "$(dirname "$0")" && pwd)
+for _f in "$_K64D"/../local_paths.env "$_K64D"/../*/local_paths.env "$_K64D"/../../local_paths.env "$_K64D"/../../*/local_paths.env; do
+  [ -f "$_f" ] || continue
+  while IFS='=' read -r _k _v; do
+    case $_k in ''|'#'*) continue ;; esac
+    eval "[ -n \"\${$_k}\" ] || export $_k=\"\$_v\""
+  done < "$_f"
+done
 EXE=${KESTREL_EXE:-kestrel64}
 TMP=${TMPDIR:-/tmp}/t3d_hash.$$
 mkdir -p "$TMP"
