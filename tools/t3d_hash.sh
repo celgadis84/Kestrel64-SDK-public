@@ -14,7 +14,7 @@ while [ $# -gt 0 ]; do
     *) break ;;
   esac
 done
-EXE=${KESTREL_EXE:-/e/Claude/N64/kestrel64-bin-sdk/kestrel64-soft.exe}
+EXE=${KESTREL_EXE:-kestrel64}
 TMP=${TMPDIR:-/tmp}/t3d_hash.$$
 mkdir -p "$TMP"
 if [ $# -eq 0 ]; then

@@ -401,7 +401,7 @@ is close on large spans (64x64 1C+Z 7570 vs 8520) but far too cheap on short / n
 (2x1 26 vs 77, 16x16 630 vs 1188), which is why it under-reads a real game scene (~600 tris of short spans)
 by ~3x. Second pass added 1C+Z+RA (AA without IM_RD), 1C+ZC (compare only), 1C+ZU (update only).
 
-**Hardware, mode sweep, 2026-11-04** (`docs/data/rdptime_hw_2026-11-04b.csv`, 61 configs, build
+**Hardware, mode sweep, 2026-11-04** (raw table not in this repository, 61 configs, build
 7f1a7ba; `tools/rdptime_fit.py` on it). Per line / per pixel, GCLK (base ~40-90):
 
 | what | /line | /px | read |

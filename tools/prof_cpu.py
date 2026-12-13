@@ -150,7 +150,7 @@ def main():
             advance(a.fields)
         else:
             if a.steps:    # drive the game to the scene first (pad.py counts guest fields)
-                pad = os.environ.get('KESTREL_PADPY', r'E:\Claude\N64\kestrel64\scripts\pad.py')
+                pad = os.environ.get('KESTREL_PADPY') or sys.exit('--steps needs kestrel64\'s scripts/pad.py: set KESTREL_PADPY=/path/to/pad.py')
                 subprocess.run([sys.executable, pad] + a.steps.split(), check=True, stdout=subprocess.DEVNULL,
                                env=dict(os.environ, KESTREL_TELEMETRY_PORT=str(a.port)))
             if a.wait_log:

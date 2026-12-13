@@ -8,9 +8,10 @@ Env: KESTREL_THREADS=0 (deterministic), own PID only is killed on timeout.
 Prints: exit state, wall time, whether the last framebuffer is non-black (and the non-black
 fraction), and the ISViewer lines that match --grep (default '^\\[').
 """
-import argparse, os, re, subprocess, sys, time
+import argparse, os, re, shutil, subprocess, sys, time
 
-EXE = os.environ.get("KESTREL_EXE", "E:/Claude/N64/kestrel64-bin-sdk/kestrel64.exe")
+EXE = (os.environ.get("KESTREL_EXE") or shutil.which("kestrel64")
+       or sys.exit("kestrel64 not found: put it on PATH or set KESTREL_EXE=/path/to/kestrel64"))
 
 
 def bmp_stats(path):

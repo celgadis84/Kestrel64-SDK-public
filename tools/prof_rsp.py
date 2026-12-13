@@ -16,10 +16,11 @@ instruction counts.
 VI fields, then profiles exactly N fields (`frame.advance`), so demos whose scene is a function
 of the frame number give the same numbers on every run (A/B of ucode changes at ~0.1%).
 """
-import argparse, json, os, socket, struct, subprocess, sys, time
+import argparse, json, os, shutil, socket, struct, subprocess, sys, time
 
-EXE = os.environ.get('KESTREL_EXE', 'kestrel64')
-EXE_PRDP = os.environ.get('KESTREL_EXE_PRDP', EXE)
+EXE = (os.environ.get('KESTREL_EXE') or shutil.which('kestrel64')
+       or sys.exit('kestrel64 not found: put it on PATH or set KESTREL_EXE=/path/to/kestrel64'))
+EXE_PRDP = os.environ.get('KESTREL_EXE_PRDP', EXE)    # build with the GPU RDP backend, if different
 
 
 class Tel:

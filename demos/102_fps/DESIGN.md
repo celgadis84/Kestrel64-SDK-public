@@ -10,7 +10,7 @@ Type: single-player skirmish against 6 AI soldiers in a walled container yard + 
 ## Build / run
 
 ```sh
-export PATH=/c/msys64/clang64/bin:$PATH
+export PATH=$MSYS2_ROOT/clang64/bin:$PATH   # Windows: MSYS2 install dir
 cmake -S . -B build-nologo && ninja -C build-nologo demos/102_fps/102_fps.z64
 LOG_LINES=400 timeout 590 sh tools/run_kestrel.sh build-nologo/demos/102_fps/102_fps.z64 <scratch>/fps.png 500000000
 ```

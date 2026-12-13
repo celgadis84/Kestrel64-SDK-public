@@ -8,7 +8,7 @@ Type: GTA-style open city. Walk (third person), take any car, drive in traffic. 
 ## Build / run
 
 ```sh
-export PATH=/c/msys64/clang64/bin:$PATH
+export PATH=$MSYS2_ROOT/clang64/bin:$PATH   # Windows: MSYS2 install dir
 cmake -S . -B build-nologo && ninja -C build-nologo demos/104_city/104_city.z64
 LOG_LINES=400 timeout 590 sh tools/run_kestrel.sh build-nologo/demos/104_city/104_city.z64 <scratch>/city.png 600000000
 ```

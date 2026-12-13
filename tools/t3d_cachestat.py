@@ -1,10 +1,11 @@
 """rspq block cache counters of a compat ROM after N fields (see compat/libdragon/src/k64c_block.c).
 Usage: t3d_cachestat.py <rom> <elf> [--fields 300] [--port 9149]"""
-import argparse, os, struct, subprocess, sys, time
+import argparse, os, shutil, struct, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(__file__))
 from t3d_ab import EXE, Tel, q_blob
 
-NM = 'C:/msys64/clang64/bin/llvm-nm.exe'
+NM = (shutil.which('llvm-nm', path=os.path.join(os.environ['K64_LLVM_DIR'], '') if os.environ.get('K64_LLVM_DIR') else None)
+      or sys.exit('llvm-nm not found: put LLVM on PATH or set K64_LLVM_DIR'))
 NAMES = ['replay', 'record', 'recfail', 'new', 'dead', 'nokey', 'full', 'why', 'fast', 'evict']
 
 

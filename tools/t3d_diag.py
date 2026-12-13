@@ -1,10 +1,11 @@
 """Why does a ROM not draw: run it, then print flips, the CPU pc/ra as symbols, RSP state and the
 emulator's console tail. Usage: t3d_diag.py <rom> <elf> [--fields 180] [--port 9149]"""
-import argparse, bisect, os, subprocess, sys, time
+import argparse, bisect, os, shutil, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(__file__))
 from t3d_ab import EXE, Tel
 
-NM = 'C:/msys64/clang64/bin/llvm-nm.exe'
+NM = (shutil.which('llvm-nm', path=os.path.join(os.environ['K64_LLVM_DIR'], '') if os.environ.get('K64_LLVM_DIR') else None)
+      or sys.exit('llvm-nm not found: put LLVM on PATH or set K64_LLVM_DIR'))
 
 
 def syms(elf):

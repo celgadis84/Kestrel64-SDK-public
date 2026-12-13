@@ -6,7 +6,8 @@ From an empty folder to a ROM that runs, then where each part of the SDK lives.
 
 | Tool | Why |
 |------|-----|
-| LLVM: `clang`, `ld.lld`, `llvm-objcopy` (any recent release) | compiles C and CPU assembly for the VR4300 (`mips64-none-elf`, n32 ABI). No GCC cross toolchain is used. |
+| LLVM: `clang`, `ld.lld`, `llvm-objcopy` (any recent release) | assembles CPU assembly, links, makes the ROM. Compiles C too with `-DK64_GCC=OFF`. |
+| `mips64-elf-gcc` | compiles the C/C++ by default (`K64_GCC=ON`); see the README, "Setting up your environment". |
 | CMake >= 3.20 and Ninja | build |
 | Python 3 | host tools: RSP assembler (`tools/k64rsp.py`), ROM builder, asset bakers |
 | Pillow (`pip install pillow`) | textures, fonts, the boot logo |

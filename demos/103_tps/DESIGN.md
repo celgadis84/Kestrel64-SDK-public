@@ -9,7 +9,7 @@ weapon pass is gone, the player is a visible skinned soldier.
 ## Build / run
 
 ```sh
-export PATH=/c/msys64/clang64/bin:$PATH
+export PATH=$MSYS2_ROOT/clang64/bin:$PATH   # Windows: MSYS2 install dir
 cmake -S . -B build-nologo && ninja -C build-nologo demos/103_tps/103_tps.z64
 LOG_LINES=200 timeout 590 sh tools/run_kestrel.sh build-nologo/demos/103_tps/103_tps.z64 <scratch>/tps.png 150000000
 ```

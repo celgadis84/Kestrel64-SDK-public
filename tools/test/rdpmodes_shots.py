@@ -6,10 +6,11 @@
 Runs in parallel (own telemetry port each, only own PIDs are killed), writes outdir/mode<k>.png and
 a contact sheet with all modes (thumbnails 160x120) so that one look is enough.
 """
-import argparse, os, subprocess, sys, time
+import argparse, os, shutil, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-EXE = os.environ.get("KESTREL_EXE", "E:/Claude/N64/kestrel64-bin-sdk/kestrel64.exe")
+EXE = (os.environ.get("KESTREL_EXE") or shutil.which("kestrel64")
+       or sys.exit("kestrel64 not found: put it on PATH or set KESTREL_EXE=/path/to/kestrel64"))
 PY = sys.executable
 
 
