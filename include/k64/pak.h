@@ -92,6 +92,11 @@ int k64_cpak_find(const k64_cpak_fs_t *fs, u32 game, u16 company, const char *na
 // entry; *index gets its entry.
 k64_cpak_err_t k64_cpak_create(k64_cpak_fs_t *fs, u32 game, u16 company, const char *name,
                                const char *ext, u32 bytes, int *index);
+// The same with name / ext already in the pak font (16 and 4 bytes, zero-padded), stored and
+// compared as they are: what code written for the libultra file system passes.
+int k64_cpak_find_raw(const k64_cpak_fs_t *fs, u32 game, u16 company, const u8 name[16], const u8 ext[4]);
+k64_cpak_err_t k64_cpak_create_raw(k64_cpak_fs_t *fs, u32 game, u16 company, const u8 name[16],
+                                   const u8 ext[4], u32 bytes, int *index);
 k64_cpak_err_t k64_cpak_delete(k64_cpak_fs_t *fs, int index);
 k64_cpak_err_t k64_cpak_note_read(k64_cpak_fs_t *fs, int index, u32 offset, void *dst, u32 len);
 k64_cpak_err_t k64_cpak_note_write(k64_cpak_fs_t *fs, int index, u32 offset, const void *src, u32 len);

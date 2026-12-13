@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""k64vid_vlc.py OUT_PY OUT_H FILE.k64v... : trains the K64V v4 coefficient code.
+
+One joint code per token (last, run, |level|), the sign bit after it, every code at most 10
+bits: one lookup of the next 10 bits decodes a token (the sign is the bit after its code).
+Tokens outside the table use the escape code, then last (1 bit), ue(run), ue(|level| - 1),
+sign. The statistics come from v3 files (ue(count - 1), {ue(run), ue(|level| - 1), sign});
+the code lengths are length-limited Huffman (package-merge), assigned canonically in the
+order (length, last, run, level), the escape last among its length.
+
+Writes the table for tools/k64vid.py (OUT_PY) and src/video/video.c (OUT_H). The shipped
+table was trained on a 320x160 game FMV coded at q2 and q10."""
+import collections, struct, sys
+import numpy as np
+
+import os
+MAXLEN = int(os.environ.get("K64VLC_MAXLEN", "10"))
+
+def stats(path, counts):
+    data = open(path, 'rb').read()
+    magic, ver, flags, w, h, fps, nframes, rate, ch, npred, maxp, size, maxaf = \
+        struct.unpack('>4sHHHHIIIHHIII', data[:40])
+    assert magic == b'K64V' and ver == 3
+    nch = ch if rate else 0
+    pos = 64 + 32 * npred * nch
+    for f in range(nframes):
+        nxt, nbits, naf, crc, acrc = struct.unpack('>IIIII', data[pos:pos + 20])
+        a = pos + 32 + (max(nch, 1) * naf * 9 + 15) // 16 * 16
+        s = ''.join(np.where(np.unpackbits(np.frombuffer(data[a:a + nbits + 8], dtype=np.uint8)), '1', '0'))
+        p = 6
+        def ue():
+            nonlocal p
+            z = s.index('1', p) - p
+            v = int(s[p + z:p + 2 * z + 1], 2) - 1
+            p += 2 * z + 1
+            return v
+        is_p = s[0] == '1'
+        for my in range(h // 16):
+            for mx in range(w // 16):
+                mode = ue() if is_p else 2
+                if mode == 0: continue
+                if mode == 3: ue(); ue()
+                cbp = int(s[p:p + 6], 2); p += 6
+                for k in range(6):
+                    if not cbp & (0x20 >> k): continue
+                    n = ue() + 1; counts[("n", n, 0)] += 1
+                    for t in range(n):
+                        r = ue(); l = ue() + 1; p += 1
+                        counts[(int(t == n - 1), r, l)] += 1
+        pos += size; size = nxt
+
+def ue_len(v):
+    return 2 * (v + 1).bit_length() - 1
+
+def package_merge(w, L):
+    """Code lengths <= L minimising sum w[i] * len[i]."""
+    n = len(w)
+    leaves = sorted((w[i], (i,)) for i in range(n))
+    cur = list(leaves)
+    for _ in range(L - 1):
+        pk = [(cur[i][0] + cur[i + 1][0], cur[i][1] + cur[i + 1][1]) for i in range(0, len(cur) - 1, 2)]
+        cur = sorted(leaves + pk, key=lambda x: x[0])
+    ln = [0] * n
+    for _, syms in cur[:2 * n - 2]:
+        for i in syms: ln[i] += 1
+    return ln
+
+def esc_bits(s):
+    return 1 + ue_len(s[1]) + ue_len(s[2] - 1) + 1
+
+def build(counts):
+    items = sorted(counts.items(), key=lambda kv: -kv[1])
+    best = None
+    for n in list(range(16, 64, 8)) + list(range(64, min(len(items), 500), 16)):
+        tab = [kv for kv in items[:n] if kv[0][1] < 64 and kv[0][2] < 256]
+        rest = [kv for kv in items[n:]] + [kv for kv in items[:n] if kv[0][1] >= 64 or kv[0][2] >= 256]
+        escw = sum(c for _, c in rest) + 1
+        ln = package_merge([c for _, c in tab] + [escw], MAXLEN)
+        bits = sum(c * (l + 1) for (_, c), l in zip(tab, ln)) + \
+               sum(c * (ln[-1] + esc_bits(s)) for s, c in rest)
+        if best is None or bits < best[0]: best = (bits, tab, ln)
+    bits, tab, ln = best
+    ent = [(l, s) for (s, _), l in zip(tab, ln)] + [(ln[-1], (2, 0, 0))]   # escape: sorts last
+    ent.sort()
+    return bits, [(l, s[0] if s[0] < 2 else 0, s[1], s[2]) for l, s in ent]
+
+def main():
+    out_py, out_h = sys.argv[1], sys.argv[2]
+    counts = collections.Counter()
+    import os, pickle
+    cache = os.environ.get("K64VLC_CACHE")
+    if cache and os.path.exists(cache): counts = pickle.load(open(cache, "rb"))
+    else:
+        for f in sys.argv[3:]: stats(f, counts)
+        if cache: pickle.dump(counts, open(cache, "wb"))
+    ncount = {k[1]: c for k, c in counts.items() if k[0] == 'n'}
+    counts = collections.Counter({k: c for k, c in counts.items() if k[0] != 'n'})
+    total = sum(counts.values())
+    old = sum(c * (ue_len(r) + ue_len(l - 1) + 1) for (t, r, l), c in counts.items()) + \
+          sum(c * ue_len(n - 1) for n, c in ncount.items())
+    nblk = sum(ncount.values())
+    bits, vlc = build(counts)
+    intab = sum(counts[(t, r, l)] for _, t, r, l in vlc if l)
+    print("escape share %.1f%%" % (100 - 100 * intab / total))
+    print("tokens %d, blocks %d: v3 %.3f bits/token (count included), v4 %.3f bits/token, %d codes, escape len %d"
+          % (total, nblk, old / total, bits / total, len(vlc), [e[0] for e in vlc if e[3] == 0][0]))
+    with open(out_py, 'w', newline='\n') as f:
+        f.write("# K64V v4 coefficient code (generated by tools/k64vid_vlc.py): canonical order,\n")
+        f.write("# (code length, last, run, |level|); |level| 0 is the escape.\n")
+        f.write("VLC = [\n")
+        for i in range(0, len(vlc), 8):
+            f.write("    " + " ".join("(%d, %d, %d, %d)," % e for e in vlc[i:i + 8]) + "\n")
+        f.write("]\n")
+    with open(out_h, 'w', newline='\n') as f:
+        f.write("// K64V v4 coefficient code (generated by tools/k64vid_vlc.py): canonical order,\n")
+        f.write("// {code length, last, run, |level|}; |level| 0 is the escape.\n")
+        f.write("static const u8 k64v_vlc[%d][4] = {\n" % len(vlc))
+        for i in range(0, len(vlc), 8):
+            f.write("  " + " ".join("{%d,%d,%d,%d}," % e for e in vlc[i:i + 8]) + "\n")
+        f.write("};\n")
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,1 @@
+k64_add_rom(NAME 00_boot_logo_3d NO_LOGO SOURCES main.c $<TARGET_OBJECTS:k64_logo3d> TITLE "K64 00 BOOT LOGO 3D")

@@ -1,6 +1,7 @@
 // kestrel64-sdk — flashcart SD card (see k64/sd.h): FatFs disk I/O over libcart.
 #include <k64/sd.h>
 #include <k64/pi.h>
+#include <k64/cpu.h>
 #include <k64/debug.h>
 #include "../../third_party/fatfs/diskio.h"
 #include "../../third_party/libcart/cart.h"
@@ -103,7 +104,58 @@ u32 k64_sd_pread(k64_sdfile_t *f, void *dst, u32 off, u32 len) {
   return got;
 }
 
+bool k64_sd_pread_async(k64_sdfile_t *f, void *dst, u32 off, u32 len) {
+  const DWORD *map = f->fil.cltbl;
+  FATFS *fs = f->fil.obj.fs;
+  if (!ready || !scratch || !map || !fs || ((off | len) & 511) || !len || len > SCRATCH
+      || ((u32)dst & 7) || off >= k64_sd_size(f)) return false;
+  // fast-seek map: map[0] = its size, then (clusters, first cluster) per fragment, 0 ends it
+  u32 cbytes = fs->csize * 512u, cl = off / cbytes;
+  for (u32 i = 1; map[i]; i += 2) {
+    if (cl >= map[i]) { cl -= map[i]; continue; }
+    u32 in = (cl * cbytes) + off % cbytes;               // byte offset inside this fragment
+    if (in + len > map[i] * cbytes) return false;        // runs past the fragment
+    u32 lba = (u32)(fs->database + (LBA_t)fs->csize * (map[i + 1] - 2)) + in / 512;
+    // libcart waits for the PI before each register access, so an earlier async read is done
+    // with the scratch area before the card writes it again
+    if (cart_card_rd_cart(scratch, lba, len / 512)) return false;
+    k64_dcache_invalidate(dst, len);
+    k64_pi_read_async(dst, scratch, len);
+    return true;
+  }
+  return false;
+}
+
 void k64_sd_close(k64_sdfile_t *f) { f_close(&f->fil); }
+
+extern char __rom_end[];                   // PI address of the end of the ROM image (k64.ld)
+
+#define LOAD_CHUNK 256u                    // sectors per cart read (128 KiB, multiple of 4)
+
+u32 k64_sd_load_cart(k64_sdfile_t *f) {
+  const DWORD *map = f->fil.cltbl;
+  FATFS *fs = f->fil.obj.fs;
+  if (!ready || !scratch || !map || !fs) return 0;
+  u32 left = (k64_sd_size(f) + 511) / 512;              // sectors still to copy
+  // 4-sector granularity: the EverDrive V1-V3 DMA wants 2 KiB aligned cart addresses
+  u32 bytes = ((left + 3) & ~3u) * 512;
+  u32 base = (scratch - bytes) & ~0xFFFFu;
+  if (!left || bytes >= scratch - 0x10000000u || base < (u32)__rom_end) return 0;
+  u32 dst = base;
+  // fast-seek map: map[0] = its size, then (clusters, first cluster) per fragment, 0 ends it
+  for (u32 i = 1; left && map[i]; i += 2) {
+    u32 n = (u32)map[i] * fs->csize;
+    u32 lba = (u32)(fs->database + (LBA_t)fs->csize * (map[i + 1] - 2));
+    if (n > left) n = (left + 3) & ~3u;                // last fragment: the file's tail only
+    while (n) {
+      u32 k = n < LOAD_CHUNK ? n : LOAD_CHUNK;
+      if (cart_card_rd_cart(dst, lba, k)) return 0;
+      dst += k * 512; lba += k; n -= k;
+      left = left > k ? left - k : 0;
+    }
+  }
+  return left ? 0 : base;
+}
 
 // ---- folders ----
 // Working path buffer for k64_sd_find(); find_info is the FatFs stat/readdir buffer.

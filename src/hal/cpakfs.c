@@ -309,6 +309,10 @@ bool k64_cpak_note(const k64_cpak_fs_t *fs, int i, k64_cpak_note_t *out) {
 int k64_cpak_find(const k64_cpak_fs_t *fs, u32 game, u16 company, const char *name, const char *ext) {
   u8 n[16], e[4];
   if (!encode(name, n, 16) || !encode(ext, e, 4)) return -1;
+  return k64_cpak_find_raw(fs, game, company, n, e);
+}
+
+int k64_cpak_find_raw(const k64_cpak_fs_t *fs, u32 game, u16 company, const u8 n[16], const u8 e[4]) {
   for (int i = 0; i < K64_CPAK_NOTES; i++) {
     const u8 *d = fs->dir[i];
     if (!used(fs, i) || be32(d) != game || be16(d + 4) != company) continue;
@@ -322,9 +326,18 @@ int k64_cpak_find(const k64_cpak_fs_t *fs, u32 game, u16 company, const char *na
 
 k64_cpak_err_t k64_cpak_create(k64_cpak_fs_t *fs, u32 game, u16 company, const char *name,
                                const char *ext, u32 bytes, int *index) {
+  u8 n[16], e[4];
+  if (!encode(name, n, 16) || !encode(ext, e, 4)) return K64_CPAK_ERR_NAME;
+  return k64_cpak_create_raw(fs, game, company, n, e, bytes, index);
+}
+
+k64_cpak_err_t k64_cpak_create_raw(k64_cpak_fs_t *fs, u32 game, u16 company, const u8 name[16],
+                                   const u8 ext[4], u32 bytes, int *index) {
   u8 d[32] = { 0 };
-  if (!game || !company || !encode(name, d + 0x10, 16) || !encode(ext, d + 0x0C, 4)) return K64_CPAK_ERR_NAME;
-  if (k64_cpak_find(fs, game, company, name, ext) >= 0) return K64_CPAK_ERR_EXISTS;
+  if (!game || !company) return K64_CPAK_ERR_NAME;
+  for (int k = 0; k < 16; k++) d[0x10 + k] = name[k];
+  for (int k = 0; k < 4; k++) d[0x0C + k] = ext[k];
+  if (k64_cpak_find_raw(fs, game, company, name, ext) >= 0) return K64_CPAK_ERR_EXISTS;
   int slot = -1;
   for (int i = 0; i < K64_CPAK_NOTES && slot < 0; i++) if (!used(fs, i)) slot = i;
   if (slot < 0) return K64_CPAK_ERR_DIRFULL;

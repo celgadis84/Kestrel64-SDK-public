@@ -1,7 +1,7 @@
 # Audio
 
 AI output buffers (`src/audio/audio.c`), a voice mixer whose record lists run on the RSP as
-an overlay of the kgfx microcode (`src/rsp/kgfx.S`, `cmd_audio_ovl`) or on the CPU
+an overlay of the kgfx microcode (`src/rsp/kgfx/audio.S`, `cmd_audio_ovl`) or on the CPU
 (`src/audio/mixer.c`), demo `11_audio`. API: `include/k64/audio.h`.
 
 ## Output
@@ -15,6 +15,15 @@ free. `k64_audio_next()` returns it (NULL when the queue is full), `k64_audio_su
 queues it. With one buffer of >= rate/60 frames (32 kHz: 544) per video frame the queue
 never starves; the demo fills whatever the queue has room for each frame (kestrel64:
 188 buffers in 191 frames, the AI rate).
+
+Variable size: `k64_audio_next_var(&frames)` hands out a buffer sized to what the AI queue
+lacks (a multiple of 4, at most the init size), from the averaged time between calls and the
+AI level, at the current AI rate (`k64_audio_init` again changes it). A game mixes once per
+frame what the AI consumed (32 kHz, 60 fps: ~533 frames) instead of a fixed size, so slow or
+30 fps frames do not starve the queue and no catch-up mixes pile up. Init with the largest
+buffer wanted (1600 frames at 32 kHz covers 20 fps). `k64_audio_frames()` is the size of the
+last buffer handed out; `k64_audio_gaps()` counts calls that found the AI idle after the first
+submit (audible gaps). The mixer list build (`k64_mixer_build`) takes any multiple of 4.
 
 ## Mixer
 
@@ -166,11 +175,23 @@ squares predictor, kept stable), then each frame encoded against an exact simula
 decoder (all predictors, scales around the open-loop peak, greedy residuals with clamping).
 .k64a, big-endian: 'K6A1', rate, len, loop start (0xFFFFFFFF = one-shot), nframes, npred,
 codebook offset (48), frames offset, loop state[8]; `k64_adpcm_load` checks it.
+Speed: the frame loop runs in `tools/k64adpcm_enc.c` (same output bit for bit), built once
+with the host C compiler into `~/.cache/k64sdk` and loaded through ctypes; Python when there
+is no compiler (`K64_ADPCM_PY=1` forces it). Above 16384 frames the codebook is designed on
+numpy (float sums in another order). A 39 s 44.1 kHz track: 547 s -> 5 s.
 CMake: `k64_add_rom(... SOUNDS name=file.wav[:options])` bakes each sound and links it as
 `const u8 name[]`.
 
 Demo 11 sounds (`make_sounds.py`, committed WAVs): a Karplus-Strong pluck (12000 samples,
 one-shot, SNR 26.0 dB) and an organ (600-sample attack, 120-sample loop, 42.2 dB).
+
+### VADPCM in the tracker
+
+The module player (`k64/tracker.h`) can play VADPCM samples (`k64mod.py bake --adpcm`, docs/TRACKER.md): one
+decoder block per playing note from a pool given to `k64_tracker_adpcm`. A decoder that played in a list is not
+restarted in the same list (the player marks the decoders in use at the start of each list). Cost with 16
+tracker voices + 16 effect voices (2048-frame buffers): RSP mix 4.7 - 5.6 ms, sequencer + records 1.2 - 1.4 ms.
+Voice count: `K64_MIXER_VOICES` (CMake, 16 by default) can be 32; the RSP cost follows the voices that play.
 
 ## Measured (kestrel64, `11_audio`, 544 frames)
 
@@ -184,3 +205,343 @@ against an independent Python decode, loop wrap included).
 
 With ramps in the demo (melody attack/release, organ fade in/out, a pan sweep through a
 phase flip; ~66 records): RSP ~764 us, CPU ~6190 us, 187/187 identical.
+
+## Streams (`k64/stream.h`, demo 37)
+
+Long sounds play from the cartridge: `k64_stream_open(path)` / `k64_stream_open_rom(addr)`,
+`k64_stream_play(s, voice, k64_audio_rate(), vol, pan)`, `pause/resume/stop`, `loop(on)`,
+`volume(vol, pan, ramp)`, and `k64_stream_update(s)` once per audio tick before
+`k64_mixer_build`. Mono PCM16 or VADPCM from a `.k64s` (`k64bake.py stream src.wav dst.k64s
+[--format pcm|adpcm] [--loop S]`, `tools/k64stream.py`; loop start a multiple of 16, a loop
+that is not a multiple of 16 samples long is repeated until it is).
+
+Mechanism, the pattern of the video player's PI ring: a ring of 8192 decoded samples
+(`k64_stream_t`, ~17.8 KB) is one looped mixer voice. Chunks of 2048 samples (whole 16-sample
+groups, never crossing the ring end, so 8-byte DMA alignment and D$ lines hold) are fetched by
+one async PI DMA at a time: `update` finishes the previous one (D$ invalidate; VADPCM: decode
+the staging buffer with `k64_adpcm_decode`, the CPU form of the overlay, and write back) and
+starts the next, never waiting. `wr`/`rd` are absolute sample counts; the voice position
+gives `rd`; a chunk starts only if it does not overwrite unread samples, so the ring holds
+>= ~6000 samples (~190 ms at 32 kHz) ahead. `k64_stream_underruns` counts ticks that found
+less than one buffer. One-shots are followed by zeros and stop the voice at their length.
+`play` prefills with blocking DMAs. VADPCM streams are decoded on the CPU by default
+(`k64_adpcm_decode`), or on the RSP (below).
+
+### Lossless pass (format 2, `k64/vhuf.h`, `tools/k64vhuf.py`)
+
+The baker entropy-codes the VADPCM frames by default (`--no-compress` keeps the plain format 1;
+the runtime plays both, a blob is plain unless its header says format 2, and it falls back to
+plain when it would save less than 3 % or a record would exceed `K64_VHUF_MAX_REC`). One static
+canonical Huffman pair per stream (frame header byte, 8 payload bytes), codes up to 15 bits.
+Every 128 frames (one stream chunk, 1152 bytes plain) is a separate record, so a chunk never
+needs the previous one: a block table (offsets from the data start) serves seek and loop, and
+each record ends with the byte length of the next one so sequential play needs no lookup. The
+chunk DMA lands in a 1424-byte staging area of the stream and `k64_vhuf_decode` inflates it
+into the plain frames (CPU decode: the stage; RSP decode: the ring tail, then the overlay as
+before), so the decoded PCM is bit-identical. `k64_stream_t` grows by ~5 KB (about 23 KB).
+`k64_stream_read_frames` returns a stream's plain frames (tools, tests).
+
+Measured: 6 game-music 22 kHz tracks 0.668-0.774 of the VADPCM size (TRACK_02 0.697, 03 0.725,
+04 0.705, 05 0.774, 10 0.668, 12 0.722; zlib per block 0.79-0.84, zlib over the whole stream
+0.755-0.794). Decode on the VR4300 (kestrel64, cold tables): ~186 cycles per 16-sample frame,
+0.27 % of the CPU per 22 kHz mono voice (about 0.8 % for 32 kHz stereo), against ~1860 cycles
+per frame for the ADPCM decode itself. Tests: `tools/test/vhuf_host.py` (host decoder vs baker,
+bit-exact) and demos 37 / 43 (compressed vs plain-baked stream, seek, preload, RSP, stereo).
+
+### Stereo, seek, preload, RSP decode (demo 43_audio)
+
+- **Stereo**: `k64bake.py stream --stereo` bakes a `K6S2` (two mono blobs); `k64_stream2_*`
+  plays them as two streams on two mixer voices (left channel on the left output only, right on
+  the right), started with the same step so the positions stay locked. The update fetches the
+  channel that is behind first (one PI DMA at a time).
+- **Seek**: the baker stores decoder-state snapshots every `--seek-every` samples (default 8192,
+  16 bytes each). `k64_stream_seek(s, ms)` / `_seek_sample` restore the nearest snapshot (or the
+  loop state), decode the gap on the CPU and refill the ring: the samples after a seek equal a
+  decode from the start. A loop restart already used the stored loop state.
+- **Preload**: `k64_stream_preload(s, buf)` reads and decodes the whole stream into RAM (or into the
+  stream's own ring when it fits); the voice then loops by itself and `update` only tracks position
+  and end. No DMA, no ring traffic.
+- **RSP decode** (`K64_STREAM_RSP`, `k64_stream_set_decoder`, `k64_stream_rsp_submit`): the chunk's
+  compressed bytes are DMAed to the *tail of its own ring region* and decoded in place by the
+  existing ADPCM overlay (records of 16 frames; record j writes up to 512 (j+1) bytes while the
+  unread input starts at t + 144 (j+1), asserted). Decoder state lives in four slots of a block
+  inside the stream (0 loop state, 1 seed written by the CPU, 2/3 alternate as the RSP's output
+  slots). No overlay change (IMEM delta 0). The records go in the same kgfx list as the mix; the
+  decode is "finished" at the next update, so a chunk needs two ticks (DMA, then decode) and an
+  RSP stream refills up to CHUNK/2 samples per tick. Records left out of a list: the update decodes
+  that chunk on the CPU, same samples.
+  Measured (kestrel64, 2048-sample chunk): CPU decode update ~2840 us per chunk; RSP mode update
+  ~58 us per chunk (build 8 records, DMA start) plus ~128 us of RSP task time (kgfx task 245 us with
+  the decode vs 117 us for the mix alone).
+
+Demo 37 self-test (headless, CPU mixer): ring == decoded source every tick through loop
+wraps and ends (PCM and VADPCM), pitch by zero crossings of a 441 Hz tone, pause/resume,
+pan, loop off, one-shot end, open from romfs. Not done: per-channel effects (low-pass/echo):
+the mixer runs on the RSP and has no bus stage to hang them on without a new overlay.
+
+## ULC music (`k64/ulc.h`, demo 77)
+
+Music and long streams compressed ~4-8x below VADPCM: ULC (github.com/Aikku93/ulc-codec,
+`FormatSpecs.md`, public domain), a full-band MDCT codec with a nibble syntax (no entropy
+coding), M/S stereo, sine window, block 2048 with transient sub-blocks. The decoder is our own,
+written from the format spec. VADPCM stays the codec for sound effects, instruments and voices
+(random access, pitch, many voices); ULC is for one or two music streams.
+
+API, the shape of `k64/stream.h`: `k64_ulc_open(s, path)` / `k64_ulc_open_rom(s, addr)`,
+`k64_ulc_play(s, l, r, k64_audio_rate(), vol, pan)` (stereo takes two voices, panned hard
+left / right), `loop(on)`, `pause/resume/stop`, `volume(vol, pan, frames)`, and
+`k64_ulc_update(s)` once per audio tick before `k64_mixer_build`. `k64_ulc_t` is ~137 KB
+(two 8192-sample rings, an 8 KB compressed ring + guard, the decoder state
+`K64_ULC_DEC_BYTES`); keep it static, 16-byte aligned.
+
+Baker: `tools/k64ulc.py in.wav out.k64u --kbps 96 [--loop SAMPLE] [--blocksize 2048]`. The
+encoding is done by the reference encoder (`ulcencodetool`, built from that repo; path in
+`K64_ULCENC`, `--encoder`, or on PATH); the script repacks its stream into a `K6U1` blob
+(48-byte header: rate, block size, channels, block count, largest block, length, codec delay,
+loop block + byte, data offset / size). Demo 77 commits its baked `data/music.k64u`, so the
+build does not need the encoder. Loops restart at a block boundary (the loop point is rounded
+down to one) and the decoder keeps its lap across the jump: the seam is an MDCT overlap of
+material that was not coded side by side (listen to it on each track).
+
+Mechanism (`src/audio/ulc.c`): compressed bytes come by async PI DMA pieces of 2 KB into an
+8 KB ring; a block is decoded once its bytes are in (a block that crosses the ring end is
+completed in a guard past it). Each `update` decodes at most one block of n samples per
+channel into the s16 rings the voices loop over. The codec delay (2 n samples) is decoded and
+skipped at `play`.
+
+Decoder (`src/audio/ulc_dec.c`, plain C, also built by `tools/test/ulc_host.c` on the host):
+nibble unpack + noise fill -> IMDCT as a DCT-IV through an N/2-point complex FFT (pre-twiddle
+with bit-reverse scatter, radix-2 stages, post-twiddle) -> sine-window overlap-add -> M/S ->
+PCM16. Fixed point: samples Q24, twiddles Q31 (one sin table of 4097 entries,
+`tools/k64ulc_sin.py`), `mulq` = high word of the 64-bit product << 1 (mult + mfhi + sll, no
+rounding). Against the reference float decoder: 74-79 dB SNR, max error 5-6 LSB of PCM16, far
+under the codec's own noise. Data cache layout matters most (the VR4300 D-cache is 8 KB,
+direct mapped): the FFT runs the stages up to 256 points chunk by chunk (2 KB stays cached),
+the larger ones as whole passes with two radix-2 stages per pass; the twiddle / window tables
+of the full block are precomputed; every array is padded by 1.5 KB (`ULCD_PAD`) so the ones
+walked side by side do not share cache lines.
+
+Measured (kestrel64, demo 77, 44.1 kHz stereo 96 kbps, 2048-sample blocks = 46.4 ms of audio):
+
+| | per block | CPU |
+|---|---|---|
+| no cache cost | 9.6 ms | 20.7 % |
+| `KESTREL_CACHECOST=1` (D-cache misses 60 cycles) | 21.6 ms | 46.5 % |
+
+Most of the time with cache cost is D-cache misses (~12 passes over 8 KB arrays per channel);
+the I-cache costs nothing. Steps that got it there (cache cost on): first Q31 build 31 ms ->
+chunked FFT + tables 27.8 ms -> padding 22.7 ms -> tables in the state struct, whole-block
+IMDCT straight to the output 22.5 ms -> two stages per pass 21.6 ms. A fused post-twiddle /
+window / PCM pass was tried and lost (24.0 ms: its scattered writes miss more).
+
+DCT-IV on the RSP (`k64_ulc_rsp(s, mem)`, after open and before play; `mem` is
+`K64_ULC_RSP_BYTES` = 48576, 16-byte aligned): every [sub]block transform of 256 coefficients
+or more runs on the standalone ucode `kulc` (`src/rsp/kulc.S`, 3.6 KB IMEM); smaller sub-blocks
+stay on the CPU. Synchronous like k2d: the decoder loads the ucode, runs it and waits, so the
+RSP must be idle whenever `k64_ulc_play` / `k64_ulc_update` run (no graphics task in flight;
+the next kgfx task reloads kgfx). The transform is a six-step FFT of n / 2 = M1 x M2 points
+(M1 = 32, or 16 for n = 256): 32-bit values in hi / lo planes, 8 columns per vector, Q15
+twiddles, products as `(2 (a c + b s)) >> 16` from the doubled 48-bit accumulator, sums as
+`vaddc` / `vadd`. The CPU scales the input so the sum of |x| lies in [2^29, 2^30) (no stage can
+overflow, none scales), packs it into rows and reads the result back
+(`src/audio/ulc_rsp.c`). Step A per group of 8 columns: strided DMA of the M1 rows,
+pre-twiddle, M1-point radix-2 DIF, inter twiddle, 8 x 8 transposes (`stv` / `ltv`) into the
+middle buffer; step B per 8 rows: M2-point DIF, post-twiddle, back to RDRAM. `ulcr_model()`
+is the ucode's arithmetic in C: `ulc_host in.k64u out.wav --rsp` prints the ring hash the
+console must give (bit exact in demo 77). Against the CPU path: 79 dB, max 6 LSB of PCM16.
+
+| demo 77, no cache cost | per block | |
+|---|---|---|
+| CPU transforms | 9.6 ms | 20.7 % CPU |
+| RSP transforms (CPU waits) | 6.6 ms | 14.2 % CPU + RSP |
+| RSP transforms, stereo overlap | 5.9 ms | 12.6 % CPU + RSP |
+| + packing in 32-bit words | 5.6 ms | 12.1 % CPU + RSP |
+| + side channel mixed while windowed | 5.5 ms | 11.9 % CPU + RSP (CPU path 9.7 ms) |
+| of which RSP runs | ~0.48 ms per run (~3.3 runs per block) | |
+
+Overlap (`ulcd_t` `dct_start` / `dct_end`, 2026-11-06): on a stereo block without
+sub-blocks, channel 0's transform runs while the CPU unpacks channel 1's coefficients, and
+channel 1's while the CPU windows channel 0 (same results, same hashes). Blocks with
+sub-blocks still wait per run. Per run the CPU side cost ~0.38 ms of packing (`ulcr_prep`)
+and ~0.24 ms of reading back (`ulcr_fetch`), more than the RSP itself; both now move two
+lanes per 32-bit word with branch-free scaling (same bits).
+
+Packing / unpacking on the RSP (2026-11-28): the CPU only sums |x| for the exponent
+(`ulcr_exp`) and writes x back; kulc DMAs x itself and packs it into the IN rows (scalar,
+16 rows per batch), and after step B unpacks the OUT rows into natural order (pairs of rows j,
+j' with bitrev(j) + bitrev(j') = M2 - 1 fill two whole chunks of 2 M1 words) straight into the
+decoder's `dct` array, or back over x itself when the previous result in `dct` may still be read
+(x is all packed before step A, so no RSP-only output buffers: `K64_ULC_RSP_BYTES` stays 48576;
+`dct` is invalidated at start so no dirty line lands over the output). The decoder reads the
+transform there (`ulcd_t dct_out`), so no copy; channel 1's coefficients go to `fft` while
+channel 0's run still owns `coef`. Demo 77 `rsp play` (5 blocks): 27.56 ms before, 26.83 ms now. Same bits: demo 77 ring hash ed558a19 = host model.
+kulc: 3.6 KB IMEM (of 4), 256 B parameters (0x0C0: P_X .. P_RND, 0x0E0: bitrev table over M2).
+
+| demo 77, rsp 5 s, no cache cost | decode per block | CPU work | CPU waiting on RSP |
+|---|---|---|---|
+| before (2a86cd8d: CPU packs / unpacks) | 5.51 ms | 4.83 ms | 0.68 ms |
+| RSP packs / unpacks (unrolled scalar) | 5.21 ms | 3.70 ms | 1.54 ms |
+
+(CPU work / wait split from `prof_cpu.py`: decoder functions vs `job_complete`, the mixer as
+the fixed reference.)
+
+Pipeline, windowing on the RSP, bitstream rework (2026-11-28):
+- **Pipeline** (`pipe_begin` / `pipe_finish` in `ulc.c`): a stereo block of whole transforms
+  is unpacked (both channels, `ulcd_block_begin`, the l1 sum for the exponent folded into
+  `coefs`: no `ulcr_exp` pass) and both transforms go to the RSP as one job (kulc `P_NEXT`
+  chain); `k64_ulc_update` returns at once and the next call finishes the block. The CPU only
+  waits when the ring is low.
+- **kulw** (`src/rsp/kulw.S`, 1.5 KB): when the block has the full overlap (ov = n = 2048),
+  kulc's `done` loads kulw over its own IMEM (`P_OVL`: a 64 B DMEM image in the decoder's
+  `out[1]` padding + the code), which does lap / sine window / M/S / PCM16 for both channels
+  vectorially straight into the s16 rings (exact `mulq`); `pipe_finish` only invalidates the
+  ring lines. The next job reloads kulc (`k64_rsp_loaded` cleared).
+- **coefs**: tables per quantizer built once (value and l1 term per nybble), byte-aligned runs
+  of plain coefficient pairs one byte per step, zero runs unrolled, the l1 sum in 32 bits per
+  quantizer run (same bits).
+- **Noise signs**: the fill / decay sign generator is internal to the decoder (not in the
+  bitstream), so it now gives 32 signs per xorshift step instead of folding one sign per
+  coefficient into a serial chain; the decay magnitude runs on its own (`mulq` is sign
+  symmetric: the same magnitudes). Files unchanged; output differs only in the noise bands'
+  signs. Checked on the host (`ulc_host`, demo 77's track): with the noise level forced to 0
+  old and new are bit-identical; the noise part (output minus the noise-free output) has the
+  same RMS (0.0000 dB), and over every decay band (level x quantizer x decay, 16..2048
+  coefficients) the band energy is identical. New hashes: ring 772d9e33 (CPU path, was
+  84f02658), rsp ring 2ead2f22 (was ed558a19), console = host model.
+
+| demo 77, rsp 5 s, no cache cost | all decoder calls per block | |
+|---|---|---|
+| 2c617e8d (demo "decode" figure: calls that decode a block) | 5.37 ms | CPU waits on each run |
+| non-blocking pipeline | 3.87 ms | |
+| + kulw windowing on the RSP | 2.81 ms | |
+| + coefs tables / pairs | 2.59 ms | |
+| + noise signs 32 per step | 2.33 ms | demo "decode" 2.12 ms, max call 6.7 ms, 0 underruns |
+| sub-block transforms overlapped (one in flight while the next unpacks) | 2.18 ms | demo "decode" 1.98 ms |
+| + last sub-block windowed in the finishing call (async) | 2.10 ms | demo "decode" 1.67 ms, max call 5.0 ms |
+| + kulw for ov < n (flat part, window table per overlap) | 1.86 ms | demo "decode" 1.63 ms, max call 5.0 ms, 0 underruns |
+
+"All decoder calls" is every `k64_ulc_update` tick's decoder time divided by the blocks
+decoded (the finishing calls included; demo 77 prints it as `all`). CPU path: 9.5 ms. Demo 83
+(15 cubes in flight): 0 underruns, ~2.1 ms per update on average (was ~6.0 ms per decoded block
+call). Transients and short overlaps (2026-11-28):
+- **Sub-block blocks** (`ulcd_block_split`): `sub_blocks` keeps one transform on the RSP while
+  the CPU unpacks the next; the last one is not waited for: `ulcd_block_begin` leaves it in
+  flight (`a_sub`: channel, transform size, position) and `ulcd_block_end` windows it
+  (`sub_win`) and mixes (`mixout`) in the next update call, like a whole block.
+- **kulw for ov < n**: a whole block with ov = 0 or 64 .. n / 2 also goes to kulw. `W_FC` =
+  (n - ov) / 64 flat chunks skip the window DMA and only do M/S + PCM16 (128 (x + 256) in the
+  accumulator); the rest uses a (cos, sin) table of that overlap that `ulcd_win` writes into
+  `d->dct` (free at that point). Track mix: 347 blocks = 212 full overlap, 66 ov < n, 69
+  with sub-blocks: now only the sub-block ones window on the CPU.
+- Checks: `ulc_host --pipe` (sub-block blocks through begin / end) equals `--rsp`; demo 77 adds
+  a **stream hash** of the 96 blocks decoded after the RSP fill (pipeline + kulw path):
+  3729784b, console = host model.
+
+Demo 83 (15 cubes): ~1.62 ms per update on average (was ~2.1), max ~5.3 ms, 0 underruns.
+Decoder CPU share now (`prof_cpu.py`, samples): coefs 4.65M (~46 %, ~0.85 ms per block),
+`job_complete` 1.22M, lapwin 1.09M + sub_win 0.96M (sub-block blocks only), mixout 0.68M,
+cache ops 1.03M, ulcd_win 0.10M; `ms_lapwin` no longer shows. Left, by impact: the bitstream
+(coefs) itself; windowing of sub-block blocks on the RSP (kulw with a sub-block layout).
+
+**Bitstream decode on the scalar RSP (estimate, not prototyped).** Events per stereo block on
+demo 77's track (instrumented host copy of `coefs`, 555 B, 3.2 coefs calls): 139 byte pairs,
+239 single nybbles, 161 zero runs (932 zeros), 36 noise fills (1141 coefficients), 1181
+decay coefficients, 54 quantizer changes. Scalar RSP cost (no MULT on the SU: every `mulq`
+goes through a VU op and its latency):
+
+| part | RSP cycles / block (est.) |
+|---|---|
+| pairs (~14 each) | ~1.9k |
+| single nybbles (~19 each) | ~4.5k |
+| zero runs (stores, 2 coefs / sw pair) | ~4.2k |
+| noise fill (~5.5 / coefficient) | ~7.8k |
+| decay chain (serial `mulq` through the VU, ~16 / step) | ~18.9k |
+| quantizer changes + overhead | ~1.8k |
+| **total** | **~39k = ~0.63 ms at 62.5 MHz** (~0.32 ms without the decay chain) |
+
+vs ~0.85 ms of CPU for coefs. Fit: DMEM ~2 KB (input ~600 B, pair table 256 B, small
+per-quantizer tables instead of the 1.8 KB `q_tab`, 2 x 512 B output chunks DMA'd to the
+existing coefficient buffers in RDRAM): fits in DMEM, no `K64_ULC_RSP_BYTES` growth. IMEM:
+kulc is 3.6 KB, so it is a third ucode loaded like kulw (`P_OVL`) or a separate job.
+Coexistence with kgfx: one more arbiter job per block; its ~0.6 ms adds to the RSP's frame
+budget (kulc ~0.48 ms per run already) and a kgfx task queued behind it waits that long. The
+decay chain is serial on either side: moving only pairs / nybbles / zero runs / fills (~0.3 ms
+RSP) and keeping decay on the CPU (its share of the 0.85 ms not measured separately) is the
+cheaper split. The 0.3 ms CPU target per
+block needs the bitstream off the CPU.
+
+Demo 77 self-test: decodes 5 blocks and compares a hash of the ring with the host decoder's
+(`ulc_host`), then plays 20 s and reports decode time, underruns and the ring peak. Size: the
+16 s demo track is 188 KB at 96 kbps (PCM16 2.8 MB, VADPCM ~790 KB).
+
+### RSP arbiter (`k64/rsp.h`, demo 83)
+
+Standalone ucodes (ULC's `kulc`) share the RSP with kgfx through one SDK-wide arbiter. A
+standalone task is a `k64_rsp_job_t` (`start` loads its ucode and starts it without waiting,
+optional `finish`); `k64_rsp_submit` starts it at once when the RSP is idle, else queues it
+(FIFO) behind the task in flight. No preemption: tasks interleave at task boundaries.
+- `k64_kgfx_run` first drains the running and queued jobs (audio priority: a job never
+  starves), then owns the RSP; the next job reloads its own ucode, the next kgfx task reloads
+  kgfx (`k64_rsp_loaded`). The kgfx ucode and list format are unchanged.
+- `k64_rsp_job_wait` (ULC's `dct_end`) blocks until the job has run. If it is queued behind a
+  kgfx task, that task is completed first and `k64_kgfx_wait` then just returns its status.
+- Any other RSP user (k2d blits, direct `k64_rsp_load`) finishes a running job first through the
+  existing `k64_rsp_set_pending` / `k64_rsp_claim` hook.
+- Caveat: kgfx DMEM readbacks after `k64_kgfx_wait` (vcache, lights) must come before any
+  job runs (a ULC update in between replaces DMEM).
+So `k64_ulc_update` may be called while a kgfx task is in flight (demo 83 does it every frame
+with 15 shaded cubes); the CPU fallback (no `k64_ulc_rsp`) is untouched. Cost: nothing extra on
+the RSP (same kulc task, unchanged); the update that overlaps a kgfx task waits for it (demo 83:
+~6.0 ms per decoded block call, avg, vs 5.5 ms in demo 77 without graphics).
+
+
+## Procedural effects (`k64/sfx.h`)
+
+Loops built at boot on the CPU, no sample data in the ROM. `k64_sfx_engine` lays `fires`
+exhaust pulses (a decaying resonance of `res` cycles per firing interval, two harmonics) into
+one loop with per-event jitter of time and strength (`rough`), adds a crank-turn rumble
+(`sub`), low-passes it twice round the loop (`tone`, seamless) and soft-saturates; play it at a
+firing rate with `k64_sfx_engine_step` (16 firings in 1024 samples keeps the step well under
+4.0 up to ~1.3 kHz at 22 kHz). The jitter is what stops it sounding like a buzzer: the old
+demo engines were a 64-sample saw + pulse, one fixed period. A second voice on the same loop
+at half the rate (another start offset) gives body. `k64_sfx_noise` is seamless low-passed
+noise. Demos 100 (outboard two-stroke: dark, rough), 101 and 104 (car four-stroke).
+
+## Effects bus (`k64/reverb.h`, demo 22)
+
+`k64_mixer_t.aux` (NULL: off) adds a second stereo bus. Each block of a list is mixed twice:
+the voices into `out` as before, then the voices with a non-zero `send[i]` (Q15) into
+`aux`, the same records with volumes and ramp steps scaled by the send (`aux_records` in
+`mixer.c`). No new record type: the RSP and CPU mixers run it unchanged, and `aux` is written
+for every block (zeros when nobody sends). The music player sets `send` from MIDI CC 91.
+
+After the list ran, `k64_reverb_process(fx, aux, out, frames)` adds the effect to `out` on
+the CPU: aux summed to mono, optional one-pole low-pass, echo (one delay line, damped
+feedback, caller-owned memory), reverb (4 damped combs in parallel, then two chains of 2
+all-pass, one per output channel, so the tail is stereo). Fixed point, s16 lines; comb and
+all-pass lengths are the Freeverb/Moorer tunings scaled to the output rate (13.3 KiB of
+lines in `k64_reverb_t` covers 48 kHz).
+
+Measured (kestrel64, demo 22, 32 kHz, 544 frames, reverb + low-pass + 375 ms echo): 1.71 ms
+CPU per 17 ms buffer (~10% of a frame), constant (per sample, not per voice). The aux pass
+adds the sending voices' records to the RSP list again (demo 22 peak 129 records; RSP == CPU
+on all buffers).
+
+**RSP version** (`k64_kgfx_reverb(l, fx, aux, out, frames)`, kgfx overlay `fx`): one AUDIO
+command (header 2) after the mixer's, in the same list. The CPU keeps nothing per buffer:
+`k64_kgfx_reverb` writes (uncached) a 560-byte parameter block inside `k64_reverb_t` (overlay
+address, buffers, Q15 gains, filter state, line descriptors, three 8x9 matrices) and only
+refreshes the parts flagged in `rsp_dirty`; the RSP DMAs it in, runs the bus in chunks of 64
+frames and writes state and line positions back. Each one-pole filter (low-pass, echo damping,
+comb damping) is recursive, so 8 samples per step are done as a matrix product: column j < i
+holds (1-a)a^(i-j), the diagonal the input term, column 8 a^(i+1) times the previous output
+(one vmudh + 8 vmacf). The comb and all-pass lines are walked 8 samples at a time (lengths
+rounded down to multiples of 4 frames, so a step never straddles the delay); the echo line is
+DMAed in and out per chunk. Out = saturate(out + wet tail), interleaved like the CPU path.
+
+Measured (kestrel64, demo 22, same setup): 0.45 ms RSP per buffer vs 1.71 ms CPU; the
+mixer's AUDIO path pays one extra branch. A bit-exact C model of the RSP arithmetic in demo
+22 (`fx_model`) matches the RSP output on every buffer (192/192, echo included). It differs
+from `k64_reverb_process` by rounding inside the filters (matrix coefficients in Q15).
+Constraints: frames multiple of 8; aux, out and the echo memory 8-byte aligned; echo delay
+>= 64 frames; one path per `k64_reverb_t` (call `k64_reverb_clear` when switching).

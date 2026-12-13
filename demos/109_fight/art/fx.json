@@ -1,0 +1,22 @@
+{
+ "frames": [
+  "fx/hit0.png",
+  "fx/hit1.png",
+  "fx/hit2.png",
+  "fx/hit3.png",
+  "fx/lhit0.png",
+  "fx/lhit1.png",
+  "fx/lhit2.png",
+  "fx/block0.png",
+  "fx/block1.png",
+  "fx/block2.png",
+  "fx/dust0.png",
+  "fx/dust1.png",
+  "fx/dust2.png",
+  "fx/dust3.png",
+  "fx/shadow.png"
+ ],
+ "colors": 255,
+ "trim": true,
+ "pitch": "auto"
+}

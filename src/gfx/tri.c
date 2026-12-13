@@ -102,10 +102,13 @@ void k64_rdp_tri(u32 flags, u32 tile, const k64_svtx_t *v1, const k64_svtx_t *v2
 
   if (flags & K64_TRI_TEX) {
     // Perspective: the RDP interpolates s/w, t/w, 1/w and divides per pixel. Normalise 1/w so
-    // the largest is ~1.0 (max precision in the s15 W channel), texel coords in s10.5.
+    // the largest is ~0.5 of the s15 W channel (the W the RDP extrapolates past a vertex, at
+    // edge pixels and in the LOD's next-line sample, must not wrap), texel coords in s10.5.
     float maxw = v1->inv_w > v2->inv_w ? v1->inv_w : v2->inv_w;
     if (v3->inv_w > maxw) maxw = v3->inv_w;
-    float k = 1.f / maxw;
+    // Equal 1/w (2D, affine with perspective off): W is constant, nothing to extrapolate, and the
+    // RDP may use s, t without the divide, so they must stay unscaled (W = 1.0).
+    float k = (v1->inv_w == v2->inv_w && v2->inv_w == v3->inv_w ? 1.f : 0.5f) / maxw;
     float w1 = v1->inv_w * k, w2 = v2->inv_w * k, w3 = v3->inv_w * k;
     float s1 = v1->s * 32.f * w1, s2 = v2->s * 32.f * w2, s3 = v3->s * 32.f * w3;
     float t1 = v1->t * 32.f * w1, t2 = v2->t * 32.f * w2, t3 = v3->t * 32.f * w3;

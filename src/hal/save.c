@@ -294,7 +294,8 @@ k64_save_type_t k64_save_init(void) {
       case 4: want = K64_SAVE_SRAM768K; break;
       case 5: want = K64_SAVE_FLASH1M; break;
       case 6: want = K64_SAVE_SRAM1M; break;
-      default: want = K64_SAVE_NONE; break;    // none, or a device not supported yet
+      case 0: break;                           // none declared (every SDK ROM has "ED"): probe
+      default: want = K64_SAVE_NONE; break;    // a device not supported yet
     }
   }
   type = K64_SAVE_NONE;

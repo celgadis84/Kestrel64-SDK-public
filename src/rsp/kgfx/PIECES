@@ -1,0 +1,94 @@
+# kgfx pieces: what one game's microcode is made of (docs/KGFX.md, "Pieces").
+#
+# The sections (kgfx/<name>.S, in IMEM / DMEM order) are always there; a piece is an optional
+# part a game takes or leaves. A piece's own code lives in its piece files (kgfx/cull.S,
+# kgfx/tri4.S, kgfx/gbicc_*.S, ...), included at their place in a section under .ifdef PIECE;
+# small hooks inside shared loops stay inline as .ifdef PIECE. tools/kgfx_pieces.py reads this file, expands the presets,
+# checks needs / excludes and writes the game's top file: the piece defines (.equ NAME, 1;
+# C sees K64_KGFX_NAME=1), the section includes and the command table built from the op lines.
+# What does not fit in IMEM / DMEM fails at assembly time (.assert in the sections).
+#
+# A game picks pieces or a preset: k64_library(MYLIB KGFX <preset | PIECE>...).
+#
+# Fields are separated by '|'.
+#   section | <file>                                   kgfx/<file>.S, in this order (@cmdtab: the table)
+#   piece   | NAME | needs ... | excludes ... | what
+#   preset  | name | PIECE ...  | what
+#   op      | 0xNN | when PIECE ... (- = always) | handler | comment
+# For each opcode the last op line whose pieces are all taken wins.
+
+section | dmem
+section | @cmdtab                                 (generated from the op lines)
+section | state
+section | regs
+section | core
+section | vtx
+section | tri
+section | clip
+section | setmacros
+section | cold
+section | bones
+section | morph
+section | plight
+section | quad
+section | audio
+section | fx
+section | adpcm
+section | part
+section | sprites
+section | gbi
+section | runtime
+
+piece | CULL     |               | GBIRES AUTOSYNC | CULL command: bounding-volume test, skips a CALL / the rest of a list (kgfx/cull.S)
+piece | GBIRES   |               | AUTOSYNC        | ported GBI code: no CULL, its IMEM holds partial LIGHT loads and the GBI light colour
+piece | GBIGEOM  | GBIRES        | TRI4 VTX12      | GBI GEOM resident: an unchanged one costs no overlay load
+piece | GBIVTX   |               |                 | VTX reads the GBI vertex layout (x y z flag, s t, r g b a / s8 normal); no point lights
+piece | TRI4     | GBIRES        | GBIGEOM         | TRI4 on CULL's opcode: four triangles per command, 4-bit cache slots
+piece | NOFOG    |               | GBIVTX FOGZ VTX12 | VTX without fog (FOG is ignored, alpha goes through unchanged): 6 vector ops less per vertex pair and no FOGDATA load; for games that never use fog
+piece | VTX12    | GBIVTX GBIRES | GBIGEOM         | 12-byte colour-indexed vertices (COL12), segmented addresses, 16 cache slots; no PARTICLES, no COL
+piece | AUTOSYNC |               | GBIRES          | drop redundant raw SYNC_PIPE / SYNC_LOAD; CULL runs as a no-op (its IMEM holds the check)
+piece | GBICC    |               |                 | GBI op 8: combine tracking, 2-cycle fog -> 1-cycle (GBI overlay IMEM)
+piece | GBIRAW   |               | RAWRES          | GBI op 9: raw RDP commands in the next list slots, no RDP block (GBI overlay, kgfx/rawrdp.S)
+piece | RAWRES   |               | GBIRAW          | GBI op 9 decoded resident in cmd_viewport: no overlay load (IMEM)
+piece | GBIVP    |               |                 | GBI op 10: viewport read from the game's Vp + perspNorm (GBI overlay), no CPU copy
+piece | FOGZ     | GBIVTX        |                 | FOG takes the GBI fog factors (fm, fo): alpha from NDC z per vertex, as the GBI does
+piece | VPONLY   | GBIVP         |                 | GBI op 10 w0 bit 9: a static viewport (Vp alone, perspNorm kept)
+piece | CULLDL   |               |                 | GBI op 11: drop the rest of a list when a vertex range is outside one plane (kgfx/gbiops.S)
+piece | BRZ      |               |                 | GBI op 12: run or skip the next slot (a JUMP) by a cached vertex's z (kgfx/gbiops.S)
+piece | MODVTX   |               |                 | GBI op 13: store a word / halfword into a cached vertex (kgfx/gbiops.S)
+piece | REJ      |               |                 | reject-only clipping: a triangle that needs clipping is dropped, the clip overlay never loads
+piece | LAZYTEX  |               |                 | RDP block w0 bit 9: held until the next triangle that survives culling (a texture load whose triangles are all culled never goes out)
+piece | SUBREJ   |               |                 | drop a triangle whose y span holds no whole scanline (no pixel sample with antialias off; only for games that never draw AA triangles)
+piece | SLIVREJ  |               |                 | drop a sliver: under half a pixel per scanline on average (abs NZ < 4 dy); the RDP pays every scanline it walks for a few scattered pixels
+piece | QUADDIAG |               |                 | TRI w1 bit 31 = quad (p q r + p r s, k64model --quads): split along the diagonal with the smaller screen dy (scanlines walked = height + that dy)
+piece | QUADTRAP | QUADDIAG      | LAZYTEX         | TRI w1 bits 31 + 30 = affine quad (k64model --quads): two scanline-disjoint pieces, the RDP walks its height once (overlay kgfx/quad.S on the point light OVL_TABLE entry: no point lights)
+piece | XBUS     |               |                 | the RDP reads the commands from the OUTBUF halves in DMEM (DPC_STATUS XBUS): no output DMA, no RDRAM ring traffic; the RSP waits for the RDP each half (docs/XBUS.md)
+piece | NOCOLIDX |               | VTX12 XBUS      | no COL / colour-indexed / interleaved VTX (count 0 and flag bits ignored): ~112 B of resident IMEM for RAWRUN
+piece | RAWRUN   | NOCOLIDX      |                 | opcode 0x17 = a run of n raw RDP commands in the next list slots, copied from CMDBUF (one dispatch for a lightmap patch's SYNC_TILE / SET_TILE / SET_TILE_SIZE), skipped with the patch's triangles when a test triangle clearly faces away; no TEXGEN
+
+preset | std      | CULL GBICC                  | the standard libk64
+preset | libultra | GBIRES GBIVTX GBICC         | code ported from GBI display lists
+
+# Command table, opcodes 0x10..0x1F. Overlay commands: ovl_stub | OVL_* << 10 (the overlay index
+# in bits 14..12; the RSP PC has 12 bits, so jr ignores them). Each overlay is entered at OVL_SLOT.
+op | 0x10 | -          | ovl_stub + (16 << 10)         | PARTICLES (particle overlay)
+op | 0x10 | VTX12      | cmd_col12                     | VTX12: COL12 in place of PARTICLES
+op | 0x11 | -          | cmd_mtx                       | MTX
+op | 0x12 | -          | cmd_vtx                       | VTX (patched to ovl_stub while VTX is not resident)
+op | 0x13 | -          | cmd_tri                       | TRI
+op | 0x13 | VTX12 TRI4 | ovl_stub + (OVL_SPRITE << 10) | VTX12 + TRI4: triangles go as TRI4, TRI's opcode is TEX (GBI overlay, gbi_tex)
+op | 0x14 | -          | cmd_viewport                  | VIEWPORT
+op | 0x15 | -          | ovl_stub + (20 << 10)         | cold overlay
+op | 0x16 | -          | cmd_light                     | LIGHT
+op | 0x17 | -          | cmd_texgen                    | TEXGEN
+op | 0x17 | RAWRUN     | cmd_vtx                       | RAWRUN: raw run (VTX overlay: cmd_vtx tells it by the opcode; ovl_load keeps the entry with VTX's)
+op | 0x18 | -          | cmd_next                      | no CULL piece: CULL runs as a no-op
+op | 0x18 | CULL       | cmd_cull                      | CULL
+op | 0x18 | TRI4       | cmd_tri4                      | TRI4 on CULL's opcode
+op | 0x19 | -          | cmd_call                      | CALL
+op | 0x1A | -          | cmd_ret                       | RET
+op | 0x1B | -          | ovl_stub + (8 << 10)          | audio overlay
+op | 0x1C | -          | ovl_stub + (12 << 10)         | ADPCM overlay
+op | 0x1D | -          | ovl_stub + (20 << 10)         | cold overlay
+op | 0x1E | -          | cmd_rdp                       | RDP
+op | 0x1F | -          | cmd_end                       | END

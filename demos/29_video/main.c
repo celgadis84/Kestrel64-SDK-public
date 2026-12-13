@@ -23,19 +23,32 @@ static u32 fails;
 int main(void) {
   k64_display_init(&(k64_display_cfg_t){ .width = 320, .height = 240, .bpp = K64_BPP16, .buffers = 2 });
   static k64_video_t v;
-  bool ok = k64_video_open(&v, (u32)(uintptr_t)clip);
+  // Source: the clip in the ROM, or (to measure SD playback) a .k64v next to the ROM on the
+  // SD card: 29_video.k64v prefetched by k64_sd_pread_async, 29_vsync.k64v read synchronously.
+  u32 src = (u32)(uintptr_t)clip;
+  static k64_sdfile_t sdf;
+  const char *mode = "rom";
+  if (k64_sd_init()) {
+    if (k64_sd_open(&sdf, "29_video.k64v")) { k64_video_use_sd(&v, &sdf); src = 0; mode = "sd async"; }
+    else if (k64_sd_open(&sdf, "29_vsync.k64v")) { k64_video_use_sd(&v, &sdf); v.read_async = 0; src = 0; mode = "sd sync"; }
+  }
+  k64_printf("[29_video] source %s\n", mode);
+  bool ok = k64_video_open(&v, src);
   CHECK(ok, "open");
   if (!ok) for (;;) {}
   k64_printf("[29_video] %ux%u %u frames %u.%02u fps audio %u Hz\n", v.width, v.height, v.frames,
              v.fps >> 16, ((v.fps & 0xFFFF) * 100) >> 16, v.audio_rate);
-  if (v.audio_rate) k64_audio_init(v.audio_rate, (v.audio_rate / 60 + 4) & ~3u);
+  // AI buffers of one video frame: the AI queue (two buffers) then outlasts a decode plus the
+  // wait for a free framebuffer. With 1/60 s buffers the AI ran dry, fell behind the clip and
+  // the sample ring filled up (packets dropped, audio CRC failures).
+  if (v.audio_rate) k64_audio_init(v.audio_rate, ((u32)(((u64)v.audio_rate << 16) / v.fps) + 4) & ~3u);
   k64_surface_t ref = { .width = v.width, .height = v.height, .stride = v.width * 2, .bpp = K64_BPP16 };
   ref.pixels = k64_mem_alloc(K64_ZONE_HEAP, ref.stride * ref.height, 16);
 
   for (u32 pass = 0;; pass++) {
-    k64_video_open(&v, (u32)(uintptr_t)clip);
+    k64_video_open(&v, src);
     v.use_cpu = pass == 1;
-    u32 t_start = k64_count(), sum_p = 0, sum_r = 0, sum_a = 0, late = 0, rgb_checked = 0, apk = 0;
+    u32 t_start = k64_count(), sum_p = 0, sum_r = 0, sum_a = 0, sum_d = 0, late = 0, rgb_checked = 0, apk = 0;
     for (u32 f = 0;; f++) {
       // Frame f is due at t_start + f / fps.
       u32 due = (u32)(((u64)f << 16) * K64_COUNT_HZ / v.fps);
@@ -43,7 +56,9 @@ int main(void) {
       while (k64_count() - t_start < due) k64_video_audio(&v);
       const k64_surface_t *fb = k64_display_acquire();
       int x = (fb->width - v.width) / 2, y = (fb->height - v.height) / 2;
+      u32 td = k64_count();
       if (!k64_video_decode(&v, fb, x, y)) break;
+      sum_d += k64_count() - td;
       sum_p += v.t_parse; sum_r += v.t_recon; sum_a += v.t_audio;
       if (pass < 2) {
         u32 crc = k64_video_plane_crc(&v);
@@ -75,8 +90,8 @@ int main(void) {
     if (pass < 2) {
       CHECK(v.frame == v.frames, "decoded %u of %u frames", v.frame, v.frames);
       CHECK(apk == v.frames, "%u of %u packets decoded audio", apk, v.frames);
-      k64_printf("[29_video] %s avg per frame: parse %u us rest %u us audio %u us, %u late, %u RGB frames checked\n",
-                 pass ? "cpu" : "rsp", K64_US(sum_p) / v.frames, K64_US(sum_r) / v.frames,
+      k64_printf("[29_video] %s avg per frame: decode %u us parse %u us rest %u us audio %u us, %u late, %u RGB frames checked\n",
+                 pass ? "cpu" : "rsp", K64_US(sum_d) / v.frames, K64_US(sum_p) / v.frames, K64_US(sum_r) / v.frames,
                  K64_US(sum_a) / v.frames, late, rgb_checked);
     }
     if (pass == 1) k64_printf("[29_video] self-test %s (%u failures)\n", fails ? "FAIL" : "PASS", fails);

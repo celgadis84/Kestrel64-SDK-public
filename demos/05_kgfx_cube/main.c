@@ -17,6 +17,17 @@ static const k64_vtx_t cube_v[8] K64_ALIGN(16) = {
   {-UNIT,-UNIT, UNIT,0, 255, 40,255,255, 0,0}, { UNIT,-UNIT, UNIT,0,  40,255,255,255, 0,0},
   { UNIT, UNIT, UNIT,0, 255,255,255,255, 0,0}, {-UNIT, UNIT, UNIT,0,  60, 60, 60,255, 0,0},
 };
+#if defined(K64_KGFX_VTX12)
+// VTX12 variant: the same cube as 12-byte vertices indexing a colour array (byte offsets).
+// Both start 4 bytes past an 8-byte boundary: the RSP handles the DMA misalignment.
+static const struct { u32 pad; k64_vtx12_t v[8]; } cube_v12 K64_ALIGN(8) = { 0, {
+  {-UNIT,-UNIT,-UNIT,0, 0,0,0}, { UNIT,-UNIT,-UNIT,0, 4,0,0}, { UNIT, UNIT,-UNIT,0, 8,0,0}, {-UNIT, UNIT,-UNIT,0,12,0,0},
+  {-UNIT,-UNIT, UNIT,0,16,0,0}, { UNIT,-UNIT, UNIT,0,20,0,0}, { UNIT, UNIT, UNIT,0,24,0,0}, {-UNIT, UNIT, UNIT,0,28,0,0},
+} };
+static const struct { u32 pad, c[8]; } cube_col K64_ALIGN(8) = { 0, {
+  0xFF2828FF, 0x28FF28FF, 0x2828FFFF, 0xFFFF28FF, 0xFF28FFFF, 0x28FFFFFF, 0xFFFFFFFF, 0x3C3C3CFF,
+} };
+#endif
 // counter-clockwise when seen from outside
 static const u8 cube_i[12][3] = {
   {0,2,1},{0,3,2}, {4,5,6},{4,6,7}, {0,1,5},{0,5,4}, {3,6,2},{3,7,6}, {0,4,7},{0,7,3}, {1,2,6},{1,6,5},
@@ -26,14 +37,24 @@ static k64_mtxfx_t mtx[NCUBES] K64_ALIGN(16);
 static k64_viewport_t vp K64_ALIGN(16);
 static u64 list_buf[4 + NCUBES * 8] K64_ALIGN(16);
 
-static void cube_mvp(k64_mat4_t *mvp, const k64_mat4_t *viewproj, u32 i, float ang) {
-  k64_mat4_t ry, rx, tr, model, tmp;
+#if defined(K64_KGFX_VTX12)
+static k64_kgfx_mstack_t mstack;                   // VTX12: per-cube model matrix via the stack
+static k64_mtxfx_t vp_fx K64_ALIGN(16);
+#endif
+
+static void cube_model(k64_mat4_t *model, u32 i, float ang) {
+  k64_mat4_t ry, rx, tr, tmp;
   float fx = (float)(i % GRID_X) - (GRID_X - 1) * 0.5f, fy = (float)(i / GRID_X) - (GRID_Y - 1) * 0.5f;
   k64_mat4_rotate_y(&ry, ang * (1.f + 0.13f * i));
   k64_mat4_rotate_x(&rx, ang * 0.7f + i);
   k64_mat4_translate(&tr, fx * 2.4f, fy * 2.4f, -2.f);
   k64_mat4_mul(&tmp, &ry, &rx);
-  k64_mat4_mul(&model, &tr, &tmp);
+  k64_mat4_mul(model, &tr, &tmp);
+}
+
+static void cube_mvp(k64_mat4_t *mvp, const k64_mat4_t *viewproj, u32 i, float ang) {
+  k64_mat4_t model;
+  cube_model(&model, i, ang);
   k64_mat4_mul(mvp, viewproj, &model);
 }
 
@@ -43,16 +64,36 @@ static void draw_rsp(const k64_mat4_t *viewproj, float ang) {
   k64_kgfx_begin(&l, list_buf, K64_ARRAY_LEN(list_buf));
   k64_kgfx_viewport(&l, &vp);
   k64_kgfx_geommode(&l, K64_TRI_SHADE | K64_TRI_Z, 0, K64_KGFX_CULL_BACK);
+#if defined(K64_KGFX_VTX12)
+  k64_kgfx_gbi_segment(&l, 1, K64_PHYS(cube_v12.v));     // vertices through segment 1
+  k64_kgfx_gbi_segment(&l, 2, K64_PHYS(mtx));            // model matrices through segment 2
+  k64_kgfx_col12(&l, K64_PHYS(cube_col.c));
+  k64_mtx_to_fixed(&vp_fx, viewproj);
+  k64_kgfx_mstack_init(&l, &mstack, &vp_fx);
+#endif
   for (u32 i = 0; i < NCUBES; i++) {
     k64_mat4_t mvp, sc, m;
     k64_mat4_scale(&sc, 1.f / UNIT, 1.f / UNIT, 1.f / UNIT);
+#if defined(K64_KGFX_VTX12)
+    cube_model(&mvp, i, ang);                        // model only: the RSP does vp x model
+    k64_mat4_mul(&m, &mvp, &sc);
+    k64_mtx_to_fixed(&mtx[i], &m);
+    k64_kgfx_mtx_seg(&l, K64_KGFX_MS_LOAD, K64_KGFX_SEGADDR(2, i * sizeof mtx[0]), 0);
+    k64_kgfx_vtx12(&l, K64_KGFX_SEGADDR(1, 0), 8, 0);
+#else
     cube_mvp(&mvp, viewproj, i, ang);
     k64_mat4_mul(&m, &mvp, &sc);
     k64_mtx_to_fixed(&mtx[i], &m);
     k64_kgfx_mtx(&l, &mtx[i]);
     k64_kgfx_vtx(&l, cube_v, 8, 0);
+#endif
+#if defined(K64_KGFX_TRI4)
+    for (int t = 0; t < 12; t += 4)             // TRI4 variant: four triangles per command
+      k64_kgfx_tri4(&l, cube_i + t);
+#else
     for (int t = 0; t < 12; t += 2)
       k64_kgfx_tri2(&l, cube_i[t][0], cube_i[t][1], cube_i[t][2], cube_i[t + 1][0], cube_i[t + 1][1], cube_i[t + 1][2]);
+#endif
   }
   k64_kgfx_end(&l);
   k64_dcache_writeback(mtx, sizeof mtx);
@@ -96,6 +137,9 @@ int main(void) {
   u16 *zbuf = k64_mem_alloc(K64_ZONE_Z, 320 * 240 * 2, 64);
   k64_viewport_set(&vp, 320, 240);
   k64_dcache_writeback(&vp, sizeof vp);
+#if defined(K64_KGFX_VTX12)
+  k64_kgfx_gbi_mode(true);                             // GBI op 3 (segment) needs the GBI overlay
+#endif
 
   k64_mat4_t proj, view, viewproj;
   k64_mat4_perspective(&proj, 60.f * K64_PI / 180.f, 320.f / 240.f, 1.f, 100.f);

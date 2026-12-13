@@ -96,6 +96,11 @@ Audio state that must survive frames (ADPCM predictors, resampler phase, envelop
    SDF): images then need a DMEM load offset (today every image lands at 0x000) and a
    declared write range per ucode, and `k64_rsp_load` reports which regions it reloaded so
    kgfx resets `OVL_RESIDENT` when only IMEM came back.
+   Re-checked 2026-10-30: second microcodes now exist (kpost, ksdf, ksdfr, kvid), each
+   loaded through `k64_rsp_load` when `k64_rsp_loaded` differs. A switch back to kgfx always
+   needs its 4 KB IMEM image; region tags would only skip the 208 B DMEM image and the
+   overlay table writes, none of which holds state across tasks (the CPU keeps it). Still
+   deferred, now until a microcode keeps state in DMEM between tasks (an audio or geometry batch).
 3. Kernel/overlay split — **done for kgfx** (2026-10-02): one slot, VTX (default occupant,
    part of the image) ↔ clip overlay, tag check in `ovl_load`; `.overlay` sections in
    k64rsp.py (KGFX.md "Overlays"). Still open: `PREFETCH` hint, CPU-side grouping of clipped

@@ -6,10 +6,12 @@
 #include <stddef.h>
 #include <stdbool.h>
 
+#ifndef _ULTRATYPES_H_     // libultra code brings its own, maybe long-based
 typedef uint8_t  u8;  typedef int8_t  s8;
 typedef uint16_t u16; typedef int16_t s16;
 typedef uint32_t u32; typedef int32_t s32;
 typedef uint64_t u64; typedef int64_t s64;
+#endif
 
 #define K64_INLINE    static inline __attribute__((always_inline))
 #define K64_NOINLINE  __attribute__((noinline))
@@ -19,9 +21,16 @@ typedef uint64_t u64; typedef int64_t s64;
 #define K64_ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 
 // ---- address spaces -------------------------------------------------------
+#ifdef K64_HOST     // host build (tools/trackerhost): "physical" addresses are offsets into an arena
+extern unsigned char *k64_host_arena;
+#define K64_KSEG0(p)   ((void*)(k64_host_arena + ((unsigned long)(p) & 0x1FFFFFFF)))
+#define K64_KSEG1(p)   K64_KSEG0(p)
+#define K64_PHYS(p)    ((u32)((const unsigned char*)(p) - k64_host_arena))
+#else
 #define K64_KSEG0(p)   ((void*)(((u32)(p) & 0x1FFFFFFF) | 0x80000000))  // cached
 #define K64_KSEG1(p)   ((void*)(((u32)(p) & 0x1FFFFFFF) | 0xA0000000))  // uncached
 #define K64_PHYS(p)    ((u32)(p) & 0x1FFFFFFF)
+#endif
 
 #define K64_REG(a)     (*(volatile u32*)(a))
 

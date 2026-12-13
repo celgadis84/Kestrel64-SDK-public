@@ -47,6 +47,7 @@ ROM from `template/`, the frame loop, the cache rules, and a map of every header
 | 30_texfmt | every baked texture format (RGBA16/32, YUV16, CI4/8 with RGBA16 or IA16 palettes, I4/8, IA4/8/16) drawn by the RDP vs a CPU decode (self-test) |
 | 31_memfill | k64_mem_fill (MI repeat mode) at every alignment, RDRAM checked, timing vs memset (self-test) |
 | 32_crash | crash screen: CPU exception, `k64_panic` and `K64_ASSERT` with register dump and backtrace |
+| 33_math | vec3, atan2/acos/asin, matrix inverse / ortho / project, quaternions, frustum culling, matrix stack (self-test) |
 
 ## Build
 
@@ -69,12 +70,17 @@ self-test ROM headless in kestrel64 and prints PASS / FAIL per ROM. Docs: [docs/
   kestrel64-sdk; see [assets/trex/LICENSE.txt](assets/trex/LICENSE.txt). The credit is also
   shown on screen in the demo.
 - **[libdragon](https://github.com/DragonMinded/libdragon)** (Unlicense): the kgfx triangle
-  setup method comes from `rsp_rdpq_tri.inc` by Giovanni Bajo (`src/rsp/kgfx.S`) and the VI
+  setup method comes from `rsp_rdpq_tri.inc` by Giovanni Bajo (`src/rsp/kgfx/tri.S`) and the VI
   timing values from its `vi.c` (`src/hal/vi.c`). Its rdpq and the n64brew docs were a
   reference for RDP sync rules and render modes.
 - **[tiny3d](https://github.com/HailToDodongo/tiny3d)** by HailToDodongo: reference for the 3D
   pipeline, the packed 5.6.5 normal encoding, and the scenes used in the A/B comparisons.
 - IPL3: libdragon's open-source IPL3, see [third_party/ipl3](third_party/ipl3/LICENSE-libdragon.md).
+- Megatextures (`k64/megatex.h`): the technique (ROM-streamed 32x32 tile pyramid, LRU tile
+  cache, per-tile load blocks, distance-picked mip levels) follows the n64brew 2023 game jam
+  demo by **James Lambert** (<https://github.com/lambertjamesd>,
+  <https://github.com/lambertjamesd/n64brew2023>, MIT). Influence only: kestrel64-sdk's
+  implementation is its own, no code taken.
 
 ## License
 

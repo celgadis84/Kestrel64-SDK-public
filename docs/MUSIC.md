@@ -46,6 +46,7 @@ loop start, or again inside the loop).
 | `0x4c` bend | s16, -8192..8191 |
 | `0x6c` sustain pedal | 0 / 1 |
 | `0x7c` bend range | semitones |
+| `0x8c` effects send (CC 91) | 0..127, sets the voice's `send` on the mixer's aux bus |
 | `0xF0` tempo | u24 µs per quarter |
 | `0xF1` loop start / `0xF2` loop end (jump) / `0xFF` end | |
 
@@ -94,6 +95,29 @@ typedef struct {
 A `k64_bank_t` maps the 128 programs (missing: program 0, else silent) and, for channel 10,
 the 128 drum keys (each played at its root). Tones loop; drums are usually one-shots.
 
+### Baked banks (.k64k)
+
+Instead of filling a `k64_bank_t` in C, describe it in JSON and bake it with the WAVs
+(`k64bake.py bank bank.json out.k64k`, CMake `BANKS name=bank.json`, tool `tools/k64bank.py`):
+
+```json
+{ "programs": { "0":  { "wav": "lead.wav", "loop": 1024, "root": 69, "attack": 8, "release": 120 },
+                "3":  { "wav": "pad.wav", "format": "pcm", "loop": 0 } },
+  "drums":    { "36": { "wav": "kick.wav", "release": 30 } } }
+```
+
+Keys: `wav` (relative to the JSON), `format` `adpcm` (default) or `pcm`, `loop` (start sample;
+default one-shot), `npred`, `root` (60), `fine`, `volume` (127), `pan`, `attack` / `decay` /
+`release` (ms), `sustain` (127). A sample used by several instruments is stored once.
+
+```c
+static k64_bank_store_t kb;             // bank + instruments + VADPCM headers, ~6 KB
+K64_ASSERT(k64_bank_load(&kb, kbank));  // blob resident, 16-byte aligned (BANKS embeds it so)
+k64_music_init(&mus, &mixer, 0, 12, k64_bank_has_adpcm(&kb) ? dec : NULL, &kb.bank, k64_audio_rate());
+```
+
+Demo 22 bakes `bank.json` and checks it against its hand-made bank (`[22] baked bank ... PASS`).
+
 Per note:
 
 - step = `rate / out_rate x 2^((key - root + fine / 100 + bend) / 12)` (16.16, clamped below
@@ -116,6 +140,15 @@ would have ended by then). With enough voices it does not happen (demo 22: 0 in 
 `k64_music_stop` releases every note; `k64_music_volume` sets the master volume (0..127,
 default 100). `mus.now >> 32` is the song tick, `mus.v[]` the per-voice state (channel, key,
 stage), `mus.stats` the counters.
+
+### Live controls
+
+Besides the song's own events a program can steer a player while it plays:
+`k64_music_volume` (master), `k64_music_speed` (tempo), `k64_music_expression` and
+`k64_music_pan` (per channel, overwritten by the song's own events of that kind, reset when a
+song starts) and `k64_music_pitch` (a scale on every note's step, kept across songs, applied
+to sounding notes at once). Together they let one player per sound effect follow a game's
+volume, position and doppler without re-baking the sound.
 
 ## Measured (kestrel64, demo 22, 544-frame buffers at 32006 Hz, 12 voices)
 

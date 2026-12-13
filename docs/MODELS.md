@@ -54,8 +54,10 @@ embedded as `u8 name[]`). Runtime: `include/k64/model.h`, `src/gfx/model.c`.
    Floats are stored without denormals: the VR4300 traps on denormal operands even with
    FCSR.FS set.
 
-Per frame: `k64_model_pose` (nlerp, hierarchy) → `k64_model_prepare` (world × skin, blend per
-virtual bone, MVP to fixed point, lights into bone space) → `k64_model_draw`.
+Per frame: `k64_model_pose` (nlerp, hierarchy: the joint matrices) → `k64_model_prepare` (skin =
+joint × inverse bind for the joints a vertex uses, once per pose; world × skin, blend per
+virtual bone, MVP to fixed point, lights into bone space) → `k64_model_draw`. A model posed but
+not drawn (culled) never pays the skin products.
 
 Blob `K6M2` (big-endian, sections 16-aligned): header (84 B) · vertices (16 B, kgfx layout) ·
 commands · parent (s8) · inverse bind (float 4x4) · root · virtual bones (a, b, q, 0) ·
@@ -123,6 +125,33 @@ blender; B toggles). Trilinear filtering is not offered for baked models: it nee
 chain in TMEM next to the level 0, and a CI atlas already shares TMEM with its TLUT (the
 palette takes the upper half), so the atlas would have to shrink.
 
+### Implemented: animation clips, blending, bone attach (demo 34_modelclips)
+
+The baker samples **every** glTF animation (name from the glTF, `clipN` if unnamed) at `--fps`
+and stores their frames back to back in the animation array, clip 0 first. Header field
+`off_clips` (was padding, header stays 96 B; 0 in older blobs = one implicit clip) points to
+`k64_model_clips_t`: clip count, the joint-name hash table and per clip {name hash, first
+frame, frame count}. Names are FNV-1a 32 (`k64_model_hash`). A single-animation glTF bakes
+the same animation data as before (header `nframes` is clip 0's frame count); the model-space
+bounds and root scale cover every clip.
+
+| Call | |
+|---|---|
+| `k64_model_clip_count(m)`, `k64_model_clip_frames(m, c)` | clips, frames of one |
+| `k64_model_clip_find(m, "walk")`, `k64_model_joint_find(m, "hand")` | index or -1 |
+| `k64_model_pose(m, f)` | clip 0 (unchanged) |
+| `k64_model_pose_clip(m, c, f)` | any clip, fractional frame, loops inside the clip |
+| `k64_model_pose_blend(m, a, fa, b, fb, w)` | per joint nlerp of rotations (shortest arc) + lerp of translations; w 0 = a, 1 = b. Cost: two key lookups per joint; w <= 0 / w >= 1 is the one-clip pose (same result, one lookup) |
+| `k64_model_pose_copy(dst, src)` | dst takes src's current pose (copies of one model): joint matrices copied, and if src was already prepared in that pose, dst's prepare copies its fixed-point skins instead of building them. A crowd in one pose pays one skeleton |
+| `k64_model_joint(m, j)` | joint matrix in model space after the last pose (no inverse bind) |
+
+Attach a prop to a bone: after the pose, `world * k64_model_joint(&m, j) * local_offset`. The
+joint matrix carries the baker's root scale, so the offset is in glTF units. Joint indices
+follow the baker's parent-first order (`k64_model_joint_find` maps names). Several clips cost
+nothing at draw time: only the pose changes, `prepare` and the command lists are shared.
+`demos/34_modelclips` (`make_clips.py` writes `clips.glb`) is a CPU self-test of the table,
+looping, blend endpoints/midpoint and the joint matrices.
+
 ### Implemented: levels of detail (`--lods`, demo 10)
 
 `k64bake.py model --tris 2400 --lods 1600,1100,600` adds LODs decimated from the full mesh (the
@@ -149,6 +178,53 @@ T-Rex (demo 10, same view, kestrel64 model): LOD 0 2400 tris (1096 drawn) rsp 11
 demo picks by camera distance (14000 / 21000 / 25500; C-up/C-down move the camera, R forces
 a LOD). The CPU prepare (2.2 ms) does
 not shrink: it scales with joints and virtual bones, not triangles.
+
+### Implemented: multi-material models and large textures (`--materials`, demo 40_materials)
+
+By default the baker merges every material into one small CI atlas ('K6M2'). With
+`k64bake.py model in.glb out.k64m --materials [--mat-fmt SPEC]` each glTF material keeps its own
+texture and the blob is 'K6M3': same header, but `off_tex` points to a material table
+(`k64_model_mats_t`, one `k64_model_mat_t` per batch with its command-list range per LOD). Atlas
+models are unchanged (opt-in flag, old code path untouched; the T-Rex blob is byte-identical).
+
+- `--mat-fmt` is a comma list `key=fmt[+mips][+split]`, key = material name, material index or
+  `default` (default `ci8`), fmt = any k64_tex format (ci4, ci8, rgba16, ia8, ...), e.g.
+  `default=ci8,Brick=rgba16+mips,2=ia8`. `+mips` bakes a mip chain (same path as the baker
+  mipmaps, f2217f9); the batch then draws with the RDP trilinear modes.
+- Batches: every primitive with the same (texture, format, mips) is one batch. All untextured
+  materials share ONE flat batch: the base colour factor is baked into the vertex colours
+  (sRGB byte; a glTF `COLOR_0` attribute multiplies it per vertex, so a painted mesh with one
+  white material keeps its paint), so materials that share a texture also share a batch. Batch 0 is the flat one
+  (if any).
+- Large textures: level 0 must fit TMEM (4096 B, CI 2048 B because of the palette). A bigger
+  texture is halved (both sides, aspect kept) until it fits and the baker prints a warning
+  ("does not fit TMEM ... downscaled to WxH"). A 256x256 CI8 becomes 32x32, so to get more
+  detail pick a smaller-per-pixel format (ci4, ia4) or a lower size on purpose. Textures are
+  opaque (no alpha cutout).
+- `+split` keeps the full resolution instead: the texture is cut into tiles that fit TMEM, the
+  triangles are cut along the tile lines, and each tile in use becomes a batch with tile-local
+  UVs (at most `K64_MODEL_MAT_MAX`, 512 batches). Repeating UVs are handled. It costs one texture
+  load per tile drawn, plus the extra triangles. Demo 82: a 512x512 CI8 ground map becomes 143
+  tiles of 48x42, a 128x256 road 19 tiles of 129x15.
+- UVs are stored in texels of the batch's texture. If they leave 0..1 and the texture is a power
+  of two the batch gets `K64_MODEL_MAT_WRAP` (repeat) and UVs are shifted by the floor of their
+  minimum; otherwise they are wrapped per vertex with a warning. Values clip to +-1023.9.
+- Decimation (`--tris`, `--lods`) keeps material boundaries: vertices of different materials
+  are never merged.
+
+Runtime: `k64_model_load` builds, per textured batch, a `k64_tex_t` and an RDP block
+(SYNC_PIPE + TMEM load of tile 0 at TMEM 0 + other modes + combiner). `k64_model_draw` /
+`k64_model_draw_lod` then emit per batch: the RDP block (raw words in the kgfx list), the
+geometry mode and a CALL to that batch's command list. Reserve `K64_MODEL_MAT_LIST_WORDS(nmats)`
+words in the list. The render state comes from `k64_model_matmode_default` (1-cycle opaque, Z,
+bilinear, textured x shade; flat batches shade only); change it with `k64_model_set_matmode`
+while no list is pending. No microcode change. Textures reload at TMEM 0 for each batch, so
+call `k64_tex_tmem_forget()` after `k64_kgfx_wait()`.
+
+Demo 40 (`make_materials.py` writes `materials.glb`): four quads, RGBA16 32x32 quadrants, a
+256x256 CI8 texture (downscaled), two flat colours; the self-test samples 11 framebuffer pixels
+(`tools/test/run_selftests.sh`). Mips batches are baked and the table written, but not covered
+by a render test yet.
 
 ### Design notes (original plan)
 

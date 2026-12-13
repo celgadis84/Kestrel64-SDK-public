@@ -36,7 +36,8 @@ void k64_music_init(k64_music_t *mu, k64_mixer_t *m, u32 first, u32 nvoices, k64
                     const k64_bank_t *bank, u32 rate) {
   K64_ASSERT(first + nvoices <= K64_MIXER_VOICES && nvoices);
   *mu = (k64_music_t){ .mixer = m, .bank = bank, .dec = dec, .first = first, .nvoices = nvoices,
-                       .rate = rate, .speed = 256, .master = 100, .ppq = 96, .tempo = 500000 };
+                       .rate = rate, .speed = 256, .master = 100, .ppq = 96, .tempo = 500000,
+                       .drums = 1u << 9, .gain = GAIN, .pitch = 1.f };
   tick_rate(mu);
 }
 
@@ -79,12 +80,14 @@ static k64_voice_t *mvoice(k64_music_t *mu, u32 i) { return &mu->mixer->v[mu->fi
 static void gains(k64_music_t *mu, k64_music_voice_t *v) {
   const k64_music_channel_t *c = &mu->ch[v->ch];
   float vel = v->vel * (1.f / 127), vol = c->volume * (1.f / 127), ex = c->expression * (1.f / 127);
-  float g = vel * vel * vol * vol * ex * ex * v->inst->volume * mu->master * (GAIN / (127.f * 127.f));
+  float g = vel * vel * vol * vol * ex * ex * v->inst->volume * mu->master * (mu->gain * (1.f / (127.f * 127.f)));
   int p = c->pan + v->inst->pan;
   p = p < 0 ? 0 : p > 127 ? 127 : p;
   float a = p * (1.5707963f / 127);
   v->gain_l = g * k64_cosf(a);
   v->gain_r = g * k64_sinf(a);
+  // effects send (MIDI CC 91) onto the mixer's aux bus
+  mu->mixer->send[mu->first + (u32)(v - mu->v)] = (s16)(c->send * 258);
 }
 
 // ramps the voice to its envelope target over the frames left in the stage
@@ -93,12 +96,13 @@ static void apply(k64_music_t *mu, u32 i, u32 frames) {
   k64_voice_volume(mvoice(mu, i), (s16)(v->level * v->gain_l), (s16)(v->level * v->gain_r), frames);
 }
 
-// step (16.16) = note pitch times the channel bend, clamped to [1, 4.0) (the mixer's limit)
+// step (16.16) = note pitch times the channel bend and the player's pitch scale, clamped to
+// [1, 4.0) (the mixer's limit)
 static void set_step(k64_music_t *mu, u32 i) {
   k64_music_voice_t *v = &mu->v[i];
   const k64_music_channel_t *c = &mu->ch[v->ch];
-  float s = v->pitch;
-  if (c->bend && v->ch != 9) s *= exp2_(c->bend * (float)c->bend_range * (1.f / (8192 * 12)));
+  float s = v->pitch * mu->pitch;
+  if (c->bend && !(mu->drums >> v->ch & 1)) s *= exp2_(c->bend * (float)c->bend_range * (1.f / (8192 * 12)));
   float st = s * 65536.f;
   mvoice(mu, i)->step = st >= 262143.f ? 262143u : st < 1.f ? 1u : (u32)st;
 }
@@ -132,9 +136,9 @@ static int pick(k64_music_t *mu, const k64_instrument_t *in) {
   return best;
 }
 
-// instrument for a channel and key: the drum table on channel 10, else the channel's program
+// instrument for a channel and key: the drum table on drum channels, else the channel's program
 static const k64_instrument_t *instrument(k64_music_t *mu, u32 ch, u32 key) {
-  if (ch == 9) return mu->bank->drum[key];
+  if (mu->drums >> ch & 1) return mu->bank->drum[key];
   const k64_instrument_t *in = mu->bank->program[mu->ch[ch].program];
   return in ? in : mu->bank->program[0];
 }
@@ -151,7 +155,7 @@ static bool note_on(k64_music_t *mu, u32 ch, u32 key, u32 vel, u32 end) {
   *v = (k64_music_voice_t){ .release_tick = end, .age = ++mu->age, .inst = in, .ch = (u8)ch,
                             .key = (u8)key, .vel = (u8)vel, .stage = K64_ENV_ATTACK, .level = 1 };
   u32 rate = in->adpcm ? in->adpcm->rate : in->rate;
-  float semis = (ch == 9 ? 0.f : (float)((int)key - in->root)) + in->fine * 0.01f;
+  float semis = (mu->drums >> ch & 1 ? 0.f : (float)((int)key - in->root)) + in->fine * 0.01f;
   v->pitch = (float)rate / (float)mu->rate * exp2_(semis * (1.f / 12));
   gains(mu, v);
   v->left = frames_ms(mu, in->attack);
@@ -192,6 +196,32 @@ void k64_music_volume(k64_music_t *mu, u8 volume) {
   for (u32 c = 0; c < K64_MUSIC_CHANNELS; c++) channel_changed(mu, c, false);
 }
 
+void k64_music_drums(k64_music_t *mu, u16 mask) { mu->drums = mask; }
+
+void k64_music_gain(k64_music_t *mu, u16 q15) {
+  mu->gain = q15;
+  for (u32 c = 0; c < K64_MUSIC_CHANNELS; c++) channel_changed(mu, c, false);
+}
+
+void k64_music_expression(k64_music_t *mu, u32 ch, u8 value) {
+  if (ch >= K64_MUSIC_CHANNELS || mu->ch[ch].expression == value) return;
+  mu->ch[ch].expression = value;
+  channel_changed(mu, ch, false);
+}
+
+void k64_music_pan(k64_music_t *mu, u32 ch, u8 value) {
+  if (ch >= K64_MUSIC_CHANNELS || mu->ch[ch].pan == value) return;
+  mu->ch[ch].pan = value;
+  channel_changed(mu, ch, false);
+}
+
+void k64_music_pitch(k64_music_t *mu, float scale) {
+  if (mu->pitch == scale) return;
+  mu->pitch = scale;
+  for (u32 i = 0; i < mu->nvoices; i++)
+    if (mu->v[i].stage != K64_ENV_OFF) set_step(mu, i);
+}
+
 // a note with no voice: kept for the next list; dropped when the pending queue is full
 static void defer(k64_music_t *mu, u32 ch, u32 key, u32 vel, u32 end) {
   if (mu->npending == K64_MUSIC_PENDING) { mu->stats.dropped++; return; }
@@ -227,6 +257,10 @@ static void event(k64_music_t *mu) {
       break;
     case 7: c->bend_range = *p++; channel_changed(mu, ch, true); break;
     }
+  } else if (op < 0x90) {
+    // reverb / effects send (CC 91)
+    c->send = *p++;
+    channel_changed(mu, ch, false);
   } else if (op == 0xF0) {
     // 24-bit microseconds per quarter note
     mu->tempo = (u32)p[0] << 16 | p[1] << 8 | p[2];
@@ -295,4 +329,55 @@ void k64_music_tick(void *ctx, u32 frame, u32 n) {
   }
   if (active > mu->stats.peak) mu->stats.peak = active;
   mu->now += mu->tick_rate * n;
+}
+
+// ---- baked bank (.k64k, tools/k64bank.py) ------------------------------------------------------
+static u32 bk_be16(const u8 *p) { return (u32)p[0] << 8 | p[1]; }
+static u32 bk_be32(const u8 *p) { return (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3]; }
+
+bool k64_bank_load(k64_bank_store_t *s, const void *blob) {
+  const u8 *b = blob;
+  if (bk_be32(b) != 0x4B364B31) return false;          // "K6K1"
+  u32 ni = bk_be16(b + 4), ns = bk_be16(b + 6);
+  if (!ni || ni > K64_BANK_MAX || ns > K64_BANK_MAX) return false;
+  __builtin_memset(s, 0, sizeof *s);
+  s->ninst = ni;
+  s->nsamples = ns;
+  const u8 *it = b + 264, *st = it + 16 * ni;
+  for (u32 i = 0; i < ns; i++) {
+    const u8 *e = st + 20 * i;
+    if (e[0] == 0 && !k64_adpcm_load(&s->adpcm[i], b + bk_be32(e + 4))) return false;
+  }
+  for (u32 i = 0; i < ni; i++, it += 16) {
+    k64_instrument_t *in = &s->inst[i];
+    u32 si = bk_be16(it);
+    if (si >= ns) return false;
+    const u8 *e = st + 20 * si;
+    if (e[0] == 0) in->adpcm = &s->adpcm[si];
+    else {
+      in->pcm = (const s16 *)(b + bk_be32(e + 4));
+      in->len = bk_be32(e + 8);
+      in->loop_start = bk_be32(e + 12);
+      in->rate = bk_be32(e + 16);
+    }
+    in->root = it[2];
+    in->fine = (s8)it[3];
+    in->volume = it[4];
+    in->pan = (s8)it[5];
+    in->sustain = it[6];
+    in->attack = (u16)bk_be16(it + 8);
+    in->decay = (u16)bk_be16(it + 10);
+    in->release = (u16)bk_be16(it + 12);
+  }
+  for (u32 k = 0; k < 128; k++) {
+    if (b[8 + k] && b[8 + k] <= ni) s->bank.program[k] = &s->inst[b[8 + k] - 1];
+    if (b[136 + k] && b[136 + k] <= ni) s->bank.drum[k] = &s->inst[b[136 + k] - 1];
+  }
+  return true;
+}
+
+bool k64_bank_has_adpcm(const k64_bank_store_t *s) {
+  for (u32 i = 0; i < s->ninst; i++)
+    if (s->inst[i].adpcm) return true;
+  return false;
 }

@@ -1,5 +1,5 @@
 // Demo 18 — opt-in threads (k64/thread.h, docs/SCHEDULER.md): self-test of the libultra
-// semantics, then a frame loop with a VI-woken thread.
+// semantics that code written for them relies on, then a frame loop with a VI-woken thread.
 #include <k64/k64.h>
 #include <k64/thread.h>
 

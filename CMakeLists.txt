@@ -15,10 +15,36 @@ set(K64_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}" CACHE INTERNAL "kestrel64-sdk root
 set(K64_PYTHON "${Python3_EXECUTABLE}" CACHE INTERNAL "Python used by the asset tools")
 
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -std=gnu11)
+# Sin rutas del equipo en la ROM (asserts / panic, debug info): __FILE__ sale relativo a src/ en el
+# SDK ("gfx/kgfx.c") y a la raiz del repo en los ports (la ultima regla que casa gana). gccwrap.py
+# los pasa a la ruta de WSL.
+add_compile_options(
+  "-fmacro-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}/="
+  "-fmacro-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}/src/="
+  "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}/=")
+
+# Compiler for all C/C++ (SDK library, compat layer, games): GCC for mips64-elf by default,
+# through tools/gccwrap.py (inside WSL on a Windows host). clang stays the CMake compiler
+# (it assembles the .S files and is what the command lines are written for); ld.lld links.
+option(K64_GCC "Compile all C/C++ with GCC (mips64-elf); OFF = clang" ON)
+if(K64_GCC)
+  if(CMAKE_HOST_WIN32)
+    find_program(K64_WSL wsl.exe REQUIRED)
+    set(K64_WSL_DISTRO Ubuntu_LTS CACHE STRING "WSL distro holding the GCC toolchain and asset tools")
+    set(K64_GCC_BIN "/home/celgadis/k64tools/gcc/bin/mips64-elf-gcc" CACHE STRING "GCC driver (path inside WSL)")
+    set(_launch "${K64_PYTHON};${K64_SDK_DIR}/tools/gccwrap.py;${K64_GCC_BIN};${K64_WSL};${K64_WSL_DISTRO}")
+  else()
+    find_program(K64_GCC_BIN mips64-elf-gcc REQUIRED)
+    set(_launch "${K64_PYTHON};${K64_SDK_DIR}/tools/gccwrap.py;${K64_GCC_BIN};-;-")
+  endif()
+  set(CMAKE_C_COMPILER_LAUNCHER "${_launch}")
+  set(CMAKE_CXX_COMPILER_LAUNCHER "${_launch}")
+endif()
 
 # ---- libk64 ------------------------------------------------------------------
 file(GLOB K64_LIB_SOURCES CONFIGURE_DEPENDS
-  src/hal/*.c src/rt/*.c src/gfx/*.c src/audio/*.c src/video/*.c)
+  src/hal/*.c src/rt/*.c src/gfx/*.c src/audio/*.c src/video/*.c src/cam/*.c src/col/*.c src/veh/*.c src/fx/*.c
+  src/ctl/*.c src/phys/*.c src/game/*.c)
 # Flashcart SD (k64/sd.h): libcart cart drivers + FatFs, vendored as is (third_party/*/LICENSE*)
 set(K64_SD_SOURCES third_party/libcart/cart.c third_party/fatfs/ff.c third_party/fatfs/ffunicode.c)
 set_source_files_properties(${K64_SD_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")
@@ -26,28 +52,90 @@ set_source_files_properties(third_party/fatfs/ff.c PROPERTIES
   INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/third_party/fatfs/k64)
 add_library(k64 STATIC ${K64_LIB_SOURCES} ${K64_SD_SOURCES})
 target_include_directories(k64 PUBLIC include)
+set(K64_MIXER_VOICES "" CACHE STRING "Mixer voices (k64/audio.h); empty: 16")
+set(mixv ${K64_MIXER_VOICES})
+if(NOT mixv)
+  set(mixv 16)
+endif()
+target_compile_definitions(k64 PUBLIC K64_MIXER_VOICES=${mixv})
+# what k64_library (cmake/k64.cmake) builds a game's own libk64 from
+list(TRANSFORM K64_SD_SOURCES PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/ OUTPUT_VARIABLE _sd_abs)
+set_property(GLOBAL PROPERTY K64_LIB_SOURCES ${K64_LIB_SOURCES})
+set_property(GLOBAL PROPERTY K64_SD_SOURCES ${_sd_abs})
+set_property(GLOBAL PROPERTY K64_MIXER_VOICES_STD ${mixv})
 
 # crt0 is linked as an object (not from the archive) so _start is always present.
 add_library(k64_crt0 OBJECT src/boot/crt0.S)
 
-# Boot logo, linked into every ROM by k64_add_rom (per ROM: NO_LOGO). Its data is
-# tools/k64logo.py output, committed (regenerate: python tools/k64logo.py c src/logo/logo_data.h).
+# Boot logo, linked into every ROM by k64_add_rom (per ROM: NO_LOGO), docs/LOGO.md.
+# 2D (default): k2d showcase, data from tools/k64logo.py c2d (src/logo/logo2d_data.h, committed).
+# 3D (per ROM LOGO3D, or K64_LOGO_3D): a scene authored in Blender (src/logo/blender/*.py ->
+# src/logo/assets/*.glb + track.json, committed); the models are baked here and kept in ROM
+# (.rom), DMA'd to RAM only while the logo plays.
 option(K64_LOGO "Play the Kestrel64 boot logo before main() in every ROM" ON)
-add_library(k64_logo OBJECT src/logo/logo.c)
-target_link_libraries(k64_logo PRIVATE k64)
+option(K64_LOGO_3D "Boot logo: the 3D scene instead of the 2D one in every ROM" OFF)
+add_library(k64_logo2d OBJECT src/logo/logo2d.c)
+target_link_libraries(k64_logo2d PRIVATE k64)
+set(_lg ${CMAKE_CURRENT_SOURCE_DIR}/src/logo)
+set(_lo ${CMAKE_CURRENT_BINARY_DIR}/logo)
+set(_lpairs "")
+set(_ldeps "")
+foreach(_m bird=kestrel set=set title=title)
+  string(REPLACE "=" ";" _mp ${_m})
+  list(GET _mp 0 _n)
+  list(GET _mp 1 _g)
+  add_custom_command(OUTPUT ${_lo}/${_n}.k64m
+    COMMAND ${K64_PYTHON} ${K64_SDK_DIR}/tools/k64bake.py model ${_lg}/assets/${_g}.glb ${_lo}/${_n}.k64m
+            --materials --mat-fmt default=ci4
+    DEPENDS ${_lg}/assets/${_g}.glb ${K64_SDK_DIR}/tools/k64bake.py ${K64_SDK_DIR}/tools/k64model.py VERBATIM)
+  list(APPEND _lpairs logo_${_n}=${_lo}/${_n}.k64m)
+  list(APPEND _ldeps ${_lo}/${_n}.k64m)
+endforeach()
+add_custom_command(OUTPUT ${_lo}/track.bin
+  COMMAND ${K64_PYTHON} ${_lg}/blender/track2bin.py ${_lg}/assets/track.json ${_lo}/track.bin
+  DEPENDS ${_lg}/assets/track.json ${_lg}/blender/track2bin.py VERBATIM)
+list(APPEND _lpairs logo_track=${_lo}/track.bin)
+list(APPEND _ldeps ${_lo}/track.bin)
+add_custom_command(OUTPUT ${_lo}/logo_assets.S
+  COMMAND ${K64_PYTHON} ${K64_SDK_DIR}/tools/k64bake.py embed ${_lo}/logo_assets.S --section rom ${_lpairs}
+  DEPENDS ${_ldeps} ${K64_SDK_DIR}/tools/k64bake.py VERBATIM)
+set_source_files_properties(${_lo}/logo_assets.S PROPERTIES OBJECT_DEPENDS "${_ldeps}")
+add_library(k64_logo3d OBJECT src/logo/logo3d.c ${_lo}/logo_assets.S)
+target_link_libraries(k64_logo3d PRIVATE k64)
 
 include(cmake/k64.cmake)
 
-# Standard microcode, resident in libk64.
-k64_add_ucode(k64 kgfx ${CMAKE_CURRENT_SOURCE_DIR}/src/rsp/kgfx.S)
-k64_add_ucode(k64 kvid ${CMAKE_CURRENT_SOURCE_DIR}/src/rsp/kvid.S)
+# Standard microcode, resident in libk64: kgfx built from pieces (src/rsp/kgfx/PIECES,
+# docs/KGFX.md "Pieces"; `python tools/kgfx_pieces.py --list` shows them). K64_KGFX names the
+# pieces / preset of the standard libk64 (every ROM of the build). A game that needs other
+# pieces asks for its own library instead, leaving the rest alone:
+#   k64_library(MYLIB KGFX libultra)   then   k64_add_rom(... K64LIB ${MYLIB})
+set(K64_KGFX "std" CACHE STRING "kgfx pieces / preset of the standard libk64 (src/rsp/kgfx/PIECES)")
+_k64_kgfx_top(kgfx_pieces kgfx_top ${CMAKE_CURRENT_BINARY_DIR}/kgfx/k64 ${K64_KGFX})
+foreach(f ${kgfx_pieces})
+  target_compile_definitions(k64 PUBLIC K64_KGFX_${f}=1)
+endforeach()
+k64_add_ucode(k64 kgfx ${kgfx_top})
+foreach(u kvid ksdf ksdfr kpost k2d kulc kulw krc)
+  k64_add_ucode(k64 ${u} ${CMAKE_CURRENT_SOURCE_DIR}/src/rsp/${u}.S)
+endforeach()
+
+# ---- minimal C library (compat/libc) and the SDL layer (sdl/, docs/SDL.md) ----------------
+add_library(k64_libc STATIC ${CMAKE_CURRENT_SOURCE_DIR}/compat/libc/src/libc.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/compat/libc/src/math_inline.c)
+target_include_directories(k64_libc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/compat/libc/include)
+target_compile_options(k64_libc PRIVATE -std=gnu23 -Wno-unused-function -Wno-missing-field-initializers
+  -Wno-sign-compare -Wno-format)
+target_link_libraries(k64_libc PUBLIC k64)
+add_subdirectory(sdl)
 
 # ---- demos ---------------------------------------------------------------------
 option(K64_BUILD_DEMOS "Build the demo ROMs" ON)
 if(K64_BUILD_DEMOS)
   file(GLOB _demo_dirs LIST_DIRECTORIES true ${CMAKE_CURRENT_SOURCE_DIR}/demos/*)
   foreach(d ${_demo_dirs})
-    if(EXISTS ${d}/CMakeLists.txt)
+    # A demo in progress may have its CMakeLists before its sources: skip it until main.c exists
+    if(EXISTS ${d}/CMakeLists.txt AND EXISTS ${d}/main.c)
       add_subdirectory(${d})
     endif()
   endforeach()

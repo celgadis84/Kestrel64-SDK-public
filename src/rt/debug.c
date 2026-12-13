@@ -1,6 +1,7 @@
 // kestrel64-sdk — IS-Viewer output, tiny printf, panic/crash reporting.
 #include <k64/debug.h>
 #include <k64/cpu.h>
+#include <k64/usb.h>
 
 // IS-Viewer 64 register block: write length at +0x14, text buffer at +0x20.
 #define ISV_BASE   0xB3FF0000u
@@ -57,6 +58,8 @@ int k64_vsnprintf(char *buf, u32 size, const char *fmt, va_list ap) {
     int prec = -1;
     if (*fmt == '.') { fmt++; prec = 0; while (*fmt >= '0' && *fmt <= '9') prec = prec * 10 + (*fmt++ - '0'); }
     while (*fmt == 'l') { lng++; fmt++; }
+    if (*fmt == 'z') { lng = 1; fmt++; }                       // size_t is 32 bits here
+    else while (*fmt == 'h') fmt++;                            // h / hh: promoted to int anyway
     switch (*fmt) {
       case 'd': case 'i': {
         s64 v = lng >= 2 ? va_arg(ap, s64) : lng ? va_arg(ap, long) : va_arg(ap, int);
@@ -85,9 +88,9 @@ int k64_vsnprintf(char *buf, u32 size, const char *fmt, va_list ap) {
         break; }
       case 's': {
         const char *s = va_arg(ap, const char*); if (!s) s = "(null)";
-        int len = 0; while (s[len]) len++;
+        int len = 0; while (s[len] && (prec < 0 || len < prec)) len++;   // %.Ns: at most N chars
         if (!left) for (; width > len; width--) put(&o, ' ');
-        while (*s) put(&o, *s++);
+        for (int i = 0; i < len; i++) put(&o, s[i]);
         if (left) for (; width > len; width--) put(&o, ' ');
         break; }
       case '%': put(&o, '%'); break;
@@ -112,11 +115,20 @@ void k64_printf(const char *fmt, ...) {
   k64_debug_write(buf, (u32)n);
 }
 
+void k64_debugf(const char *fmt, ...) {
+  char buf[256];
+  va_list ap; va_start(ap, fmt); int n = k64_vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap);
+  if (n > (int)sizeof buf - 1) n = sizeof buf - 1;
+  k64_debug_write(buf, (u32)n);
+  k64_usb_write(K64_USB_TEXT, buf, (u32)n);   // no-op without a USB cart
+}
+
 void k64_crash_panic(const char *msg) __attribute__((noreturn));   // crash.c
 
 void k64_panic(const char *fmt, ...) {
   char buf[160];
   va_list ap; va_start(ap, fmt); k64_vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap);
+  k64_debugf("\n[k64] PANIC: %s\n", buf);     // reaches the PC over USB too
   k64_crash_panic(buf);
 }
 

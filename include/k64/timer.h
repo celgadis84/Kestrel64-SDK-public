@@ -26,6 +26,27 @@ u64 k64_time(void);
 K64_INLINE u64 k64_time_us(void) { return k64_time() * 1000000u / K64_COUNT_HZ; }
 K64_INLINE u64 k64_ticks_to_us(u64 t) { return t * 1000000u / K64_COUNT_HZ; }
 
+// Game clock: the time a game sees (k64sdl's SDL_GetTicks, SDL_Delay, timers, performance
+// counter and wait timeouts read it). By default it is k64_time(). In fixed mode it only
+// moves by `step` ticks per k64_display_show(), by 1 ms per wait round (k64_gtime_wait) and
+// by 1 ms per 20000 reads without a show (so busy-wait loops end): what the game does each
+// frame no longer depends on how fast its code runs, and two builds of the same game give
+// the same frames. For A/B tests and profiling of ports; real time stays in k64_time().
+// Call k64_gtime_fixed before the game first reads the time; 0 = back to real time.
+void k64_gtime_fixed(u64 step);
+bool k64_gtime_is_fixed(void);
+u64 k64_gtime(void);
+// One round of a wait that ends at game time `end`: in fixed mode moves the game clock
+// forward by at most 1 ms towards `end`; in real mode does nothing.
+void k64_gtime_wait(u64 end);
+// Frame boundary: in fixed mode moves the game clock by the step (k64_display_show calls it).
+void k64_gtime_frame(void);
+// Manual stepping (fixed mode only): k64_display_show no longer steps the clock, the game calls
+// k64_gtime_frame itself at a point of its own flow. A show can happen at a different place of
+// the game's work depending on how fast the code runs (async present), a game-side step cannot.
+void k64_gtime_manual(bool manual);
+bool k64_gtime_is_manual(void);
+
 typedef struct k64_timer k64_timer_t;
 typedef void (*k64_timer_fn)(k64_timer_t *t, void *arg);
 

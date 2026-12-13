@@ -1,0 +1,21 @@
+# kestrel64-sdk documentation site: tools/build_docs.sh (docs/*.md + API pages generated from
+# include/k64 by tools/k64apidoc.py into docs/api/, demo READMEs copied into docs/demos/ by
+# tools/k64demodocs.py; neither committed). Output: build-docs/.
+site_name: kestrel64-sdk
+docs_dir: docs
+site_dir: build-docs
+use_directory_urls: false
+theme:
+  name: readthedocs
+  navigation_depth: 2
+markdown_extensions:
+  - tables
+  - toc:
+      permalink: true
+validation:
+  links:
+    not_found: info
+    unrecognized_links: info
+    absolute_links: info
+hooks:
+  - tools/mkdocs_hooks.py

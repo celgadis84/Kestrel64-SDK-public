@@ -33,8 +33,26 @@ typedef struct {
   const k64_instrument_t *drum[128];    // channel 10, by key (played at their root)
 } k64_bank_t;
 
+// Baked bank (.k64k: tools/k64bake.py bank, CMake BANKS keyword, docs/MUSIC.md) and the
+// storage its loader fills. Up to K64_BANK_MAX instruments and samples.
+#ifndef K64_BANK_MAX
+#define K64_BANK_MAX 64
+#endif
+typedef struct {
+  k64_bank_t bank;                      // pass &store.bank to k64_music_init
+  u32 ninst, nsamples;
+  k64_instrument_t inst[K64_BANK_MAX];
+  k64_adpcm_t adpcm[K64_BANK_MAX];      // VADPCM samples (by sample index)
+} k64_bank_store_t;
+// Fills `s` from a .k64k blob (in RDRAM, 16-byte aligned, stays in use: the samples play from
+// it). False if it is not one or it has more than K64_BANK_MAX instruments / samples.
+bool k64_bank_load(k64_bank_store_t *s, const void *blob);
+// True if the loaded bank has VADPCM instruments (k64_music_init then needs decoders).
+bool k64_bank_has_adpcm(const k64_bank_store_t *s);
+
 typedef struct {
   u8 program, volume, pan, expression, bend_range;
+  u8 send;                              // effects send (CC 91), 0..127, 0 = dry
   bool sustain;
   s16 bend;                             // -8192..8191
 } k64_music_channel_t;
@@ -66,7 +84,10 @@ typedef struct {
   u64 now, tick_rate;                   // song ticks, 32.32; per output frame
   u32 next;                             // tick of the next event (pos: its op byte)
   u8 master;
-  u32 played;                           // voices that mixed ADPCM in this list (restart rule)
+  u16 drums;                            // channel mask played from the drum table (bit 9)
+  float gain;                           // Q15 peak of one note at full everything
+  float pitch;                          // pitch scale of every note (1 = as written)
+  u32 played;                         // voices that mixed ADPCM in this list (restart rule)
   u32 age;
   k64_music_channel_t ch[K64_MUSIC_CHANNELS];
   k64_music_voice_t v[K64_MIXER_VOICES];
@@ -89,6 +110,20 @@ void k64_music_stop(k64_music_t *mu);
 void k64_music_volume(k64_music_t *mu, u8 volume);
 // Tempo scale, Q8 (256 = as written).
 void k64_music_speed(k64_music_t *mu, u16 speed);
+// Channels that play the bank's drum table (bit n = channel n + 1; default 1 << 9, MIDI
+// channel 10). 0: every channel plays programs.
+void k64_music_drums(k64_music_t *mu, u16 mask);
+// Peak of one note at full velocity, volumes and master, Q15 (default 20000).
+void k64_music_gain(k64_music_t *mu, u16 q15);
+// Channel expression 0..127 (as CC 11 in the song), applied to its sounding notes too; the
+// song's own expression events overwrite it. Resets to 127 when a song starts.
+void k64_music_expression(k64_music_t *mu, u32 ch, u8 value);
+// Channel pan 0..127 (64 = centre, as CC 10 in the song), applied to its sounding notes too;
+// the song's own pan events overwrite it. Resets to 64 when a song starts.
+void k64_music_pan(k64_music_t *mu, u32 ch, u8 value);
+// Pitch scale of every note (1 = as written, 2 = an octave up), applied to sounding notes
+// too; kept across songs. The step stays clamped to the mixer's range.
+void k64_music_pitch(k64_music_t *mu, float scale);
 
 // Mixer tick (k64_mixer_tick_fn): plays the events due at this block.
 void k64_music_tick(void *mu, u32 frame, u32 n);

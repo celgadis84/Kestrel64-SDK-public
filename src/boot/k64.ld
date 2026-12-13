@@ -14,9 +14,10 @@ ENTRY(_start)
 
 K64_STACK_SIZE = DEFINED(K64_STACK_SIZE) ? K64_STACK_SIZE : 0x10000;
 K64_BANK0_END  = 0x80100000;
-/* an app may align the start of .bss (--defsym=K64_BSS_ALIGN=0x2000) and of the heap
-   (K64_HEAP_ALIGN) so a change of code size moves neither its hot data's D-cache lines nor
-   the I-cache lines of code it generates on the heap */
+/* an app may align the start of .rodata (--defsym=K64_RODATA_ALIGN=0x2000, plus
+   K64_RODATA_PHASE past it), of .bss (K64_BSS_ALIGN) and of the heap (K64_HEAP_ALIGN) so a
+   change of code size moves neither its hot data's D-cache lines nor the I-cache lines of
+   code it generates on the heap */
 
 SECTIONS
 {
@@ -33,6 +34,7 @@ SECTIONS
     __text_end = .;
   }
   .rodata : ALIGN(16) {
+    . = ALIGN(DEFINED(K64_RODATA_ALIGN) ? K64_RODATA_ALIGN : 16) + (DEFINED(K64_RODATA_PHASE) ? K64_RODATA_PHASE : 0);
     *(.rodata .rodata.* .srodata .srodata.*)
   }
   .data : ALIGN(16) {
@@ -64,6 +66,10 @@ SECTIONS
   __rom_data_lma = ALIGN(__load_lma_end, 16);
   .rom (0x10000000 + __rom_data_lma) : AT(__rom_data_lma) ALIGN(16) {
     KEEP(*(.rom .rom.*))
+    /* .romtail: files spliced into the finished ROM by k64rom.py --tail (ROM_TAIL in k64_add_rom);
+       last in the image, so a changed file moves nothing else and the ELF is not relinked */
+    . = ALIGN(16);
+    KEEP(*(.romtail .romtail.*))
     . = ALIGN(16);
   }
   __rom_end = .;

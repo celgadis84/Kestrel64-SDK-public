@@ -9,7 +9,7 @@
 #define NPART 768
 #define ATLAS 32                            // 2 x 2 sprites of 16 texels
 
-static u8 blk_buf[16 + NPART * 16] K64_ALIGN(16);
+static u8 blk_buf[sizeof(k64_particles_t) + NPART * 16] K64_ALIGN(16);
 static k64_particles_t *const blk = (k64_particles_t *)blk_buf;
 static u16 atlas_px[ATLAS * ATLAS] K64_ALIGN(16);
 static u16 quad_px[16 * 16] K64_ALIGN(16);
@@ -46,12 +46,13 @@ static void set_camera(k64_vec3_t eye, k64_vec3_t at) {
 
 // Runs one list: [floor triangles], particles.
 static void run(bool floor, u32 count, u32 flags) {
-  blk->scale = k64_kgfx_particles_scale(&mvp, &vp);
+  s32 sc = k64_kgfx_particles_scale(&mvp, &vp);
+  k64_particles_set_scale(blk, sc, sc);
   blk->count = (u16)count;
   blk->flags = (u8)flags;
   blk->tile = 0;
   blk->tex_shift = 4;
-  k64_dcache_writeback(blk_buf, 16 + count * 16);
+  k64_dcache_writeback(blk_buf, sizeof(k64_particles_t) + count * 16);
   k64_kgfx_list_t l;
   k64_kgfx_begin(&l, list_buf, K64_ARRAY_LEN(list_buf));
   k64_kgfx_viewport(&l, &vp);

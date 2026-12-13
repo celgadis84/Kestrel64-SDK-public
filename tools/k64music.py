@@ -182,6 +182,8 @@ def convert(data, loop=False, loop_end=None):
                 out.append((tick, o, bytes([0x50 | ch, v])))
             elif c == 64:
                 out.append((tick, o, bytes([0x60 | ch, 1 if v >= 64 else 0])))
+            elif c == 91:
+                out.append((tick, o, bytes([0x80 | ch, v])))
             elif c == 101:
                 r[0] = v
             elif c == 100:

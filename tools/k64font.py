@@ -272,6 +272,15 @@ def bake(src, dst, size, chars='32-126', mono=False, preview=None, line_gap=0):
     if not glyphs:
         raise SystemExit('k64font: no glyphs')
     pairs = kerning(src, size, glyphs)
+    n = write(dst, glyphs, pairs, ascent, ascent + descent + line_gap, mono, preview)
+    print('k64font: %s %dpx  %d glyphs, %d kern pairs, %d sheet(s), line %d%s -> %d bytes'
+          % ((src, size) + n))
+
+
+def write(dst, glyphs, pairs, ascent, line_height, mono=False, preview=None):
+    """Writes a .k64f. glyphs: dicts cp (ascending), img (PIL 'L' 0..255 or None), w, h, xoff,
+    yoff (from the line top), adv (pixels); pairs: (left, right, quarter pixels).
+    -> (glyphs, kern pairs, sheets, line height, ', mono' or '', bytes)."""
     heights = pack_sheets(glyphs)
     from PIL import Image
     sheet_imgs = [Image.new('L', (SHEET_W, max(h, 1)), 0) for h in heights]
@@ -320,12 +329,57 @@ def bake(src, dst, size, chars='32-126', mono=False, preview=None, line_gap=0):
             body += bytes(row[x] << 4 | row[x + 1] for x in range(0, SHEET_W, 2))
     align8(body)
     struct.pack_into('>4sBBHHHHHIIII', body, 0, b'K6F1', flags, len(heights), len(glyphs),
-                     ascent + descent + line_gap, ascent, len(pairs), fallback, off_cp, off_gl, off_kn, off_sh)
+                     line_height, ascent, len(pairs), fallback, off_cp, off_gl, off_kn, off_sh)
     with open(dst, 'wb') as f:
         f.write(body)
     if preview:
         for n, im in enumerate(sheet_imgs):
             im.point(lambda v: q(v) * 17).save('%s_sheet%d.png' % (preview, n))
-    print('k64font: %s %dpx  %d glyphs, %d kern pairs, %d sheet(s), line %d%s -> %d bytes'
-          % (src, size, len(glyphs), len(pairs), len(heights), ascent + descent + line_gap,
-             ', mono' if flags & 1 else '', len(body)))
+    return (len(glyphs), len(pairs), len(heights), line_height, ', mono' if flags & 1 else '', len(body))
+
+
+# ---- baked text: strings as glyph-index sequences (see include/k64/font.h, K64_TOK_*) ----
+TOK_COLOR, TOK_SPACE, TOK_BREAK, TOK_PAGE, TOK_NL, TOK_END = 0xFFF0, 0xFFFB, 0xFFFC, 0xFFFD, 0xFFFE, 0xFFFF
+
+
+def read_font(path):
+    """-> (codepoints in glyph order, fallback glyph index) of a .k64f."""
+    with open(path, 'rb') as f:
+        b = f.read()
+    if b[:4] != b'K6F1':
+        raise SystemExit('k64font: %s is not a .k64f' % path)
+    n, = struct.unpack_from('>H', b, 6)
+    fallback, off_cp = struct.unpack_from('>H2xI', b, 14)[0], struct.unpack_from('>I', b, 16)[0]
+    return list(struct.unpack_from('>%dH' % n, b, off_cp)), fallback
+
+
+def encode_text(text, cps, fallback=0):
+    """UTF-8 text of the usual baker markup ('\n', '\f' page, 0x01..0x08 colours, U+200B break) -> u16 tokens
+    (without the END) for the font whose glyph order is `cps`. -> (tokens, set of characters the font lacks)."""
+    at = {cp: i for i, cp in enumerate(cps)}
+    out, missing = [], set()
+    for ch in text:
+        c = ord(ch)
+        if ch == ' ':
+            out.append(TOK_SPACE)
+        elif ch == '\n':
+            out.append(TOK_NL)
+        elif ch == '\f':
+            out.append(TOK_PAGE)
+        elif ch == '​':
+            out.append(TOK_BREAK)
+        elif 1 <= c <= 8:
+            out.append(TOK_COLOR + c - 1)
+        elif ch == '\r':
+            continue
+        elif c in at:
+            out.append(at[c])
+        else:
+            missing.add(ch)
+            out.append(fallback)
+    return out, missing
+
+
+def pack_tokens(tokens):
+    """u16 BE string with its END."""
+    return struct.pack('>%dH' % (len(tokens) + 1), *tokens, TOK_END)

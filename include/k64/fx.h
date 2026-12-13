@@ -1,0 +1,15 @@
+// kestrel64-sdk — fx kit: sky and time of day, weather, glows / light pools, lens flare, open water, toon, wind, screen distortion, planar reflections, screen passes (fade, vignette, scanlines, mosaic), decals (blob shadows, marks, skid trails), ribbons (light streaks, swooshes, smoke trails), particles (sparks, smoke) as glow sprites.
+#pragma once
+#include "fx/glow.h"
+#include "fx/sky.h"
+#include "fx/weather.h"
+#include "fx/flare.h"
+#include "fx/water.h"
+#include "fx/toon.h"
+#include "fx/wind.h"
+#include "fx/distort.h"
+#include "fx/mirror.h"
+#include "fx/screen.h"
+#include "fx/decal.h"
+#include "fx/ribbon.h"
+#include "fx/part.h"

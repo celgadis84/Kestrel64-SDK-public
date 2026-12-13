@@ -14,12 +14,12 @@
    priorities, a thread runs until it blocks or a higher-priority thread becomes ready; the
    only preemption points are interrupts and message-queue / priority operations. Message
    queues (`k64_mq_*`) carry RCP events (`k64_event_set`, the `osSetEventMesg` model).
-   It exists for code written for libultra threads; a typical libultra game:
+   It exists for code written for libultra threads:
 
-   - runs main (pri 10), audio (20), scheduler (30) and fault (40) threads, woken by VI
+   - A typical game runs main (pri 10), audio (20), scheduler (30) and fault (40) threads, woken by VI
      retrace and SP/DP done messages; the audio thread must preempt a long main-thread frame
      every retrace or the AI underruns.
-   - uses `osSetThreadPri(0, audio_pri + 1)` around shared audio state as a mutex:
+   - Games use `osSetThreadPri(0, audio_pri + 1)` around shared audio state as a mutex:
      this only works with strict priority scheduling.
    - Cooperative tasks (switch only on explicit yield) would break the first point; a
      time-sliced scheduler would break the second. Hence libultra's model, exactly.

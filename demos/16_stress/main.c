@@ -100,7 +100,7 @@ static u32 build_shape(int shape, u32 rows) {
 typedef struct { u32 frames, frame_us, cpu_us, rsp_us, rdp_us, drawn; } acc_t;
 
 int main(void) {
-  k64_display_init(&(k64_display_cfg_t){ .width = 320, .height = 240, .bpp = K64_BPP16, .buffers = 3 });
+  k64_display_init(&(k64_display_cfg_t){ .width = 320, .height = 240, .bpp = K64_BPP16, .buffers = 2 });
   k64_rdp_init();
   k64_text_init();
   u16 *zbuf = k64_mem_alloc(K64_ZONE_Z, 320 * 240 * 2, 64);

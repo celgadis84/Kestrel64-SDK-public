@@ -27,3 +27,6 @@ void *k64_unpack_rom_alloc(u32 rom_addr, u32 *size);
 // Decodes a .k64z already in RAM into dst (raw_size bytes, any alignment, must not
 // overlap src). Returns raw_size.
 u32 k64_unpack(void *dst, const void *src);
+// Decodes a bare LZ4 block (no .k64z header) of packed_size bytes into dst (raw_size bytes,
+// any alignment, must not overlap src). Returns raw_size.
+u32 k64_lz4_decode(void *dst, u32 raw_size, const void *src, u32 packed_size);

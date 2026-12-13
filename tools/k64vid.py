@@ -13,7 +13,7 @@ decoded on the RSP by the kgfx ADPCM overlay, the same decoder as the mixer's.
 Codec (docs/VIDEO.md): YUV 4:2:0, 16x16 macroblocks of four 8x8 Y blocks + one U + one V.
 I frames code every macroblock intra; P frames choose per macroblock between skip (copy
 the previous frame), inter (previous frame + coded residual), motion (previous frame
-displaced by a whole-pixel vector + coded residual) and intra. Blocks are an 8x8
+displaced by a whole- or half-pixel vector + coded residual) and intra. Blocks are an 8x8
 integer IDCT of dequantised coefficients, defined as the RSP computes it: two passes of a
 Q15 matrix product, each output rounded and saturated like vmulf + 7 x vmacf, so the RSP
 microcode and the CPU reference decoder (src/video/video_ref.c) are bit-exact with the
@@ -23,13 +23,19 @@ Bitstream, MSB first: frame header {1 bit P, 5 bits qscale}; per macroblock (P f
 only) ue(mode) 0 skip / 1 inter / 2 intra / 3 motion; mode 3 then se(dx - px), se(dy - py)
 with (px, py) the vector of the macroblock to the left if that one is mode 3, else (0, 0)
 (se(v): ue(2v - 1) for v > 0, else ue(-2v)). The vector moves the 16x16 luma source block,
-chroma moves by (dx >> 1, dy >> 1) (arithmetic shift); the luma source lies inside the
-frame. Skip, inter and motion predict from the previous frame. Unless skip, then 6 bits
+chroma moves by (dx >> 1, dy >> 1) (arithmetic shift). With header flag 1 (half-pel, the
+default; --no-halfpel writes 0) the vector is in half luma pixels and the chroma vector
+(dx >> 1, dy >> 1) in half chroma pixels; a fraction predicts (a + b + 1) >> 1 of the pixel
+and its right / lower neighbour, both fractions (a + b + c + d + 2) >> 2. The sources, with
+the extra column / row of a fraction, lie inside the frame. Skip, inter and motion predict from the previous frame. Unless skip, then 6 bits
 coded block pattern (Y0..Y3, U, V,
-bit 5 = Y0); per coded block ue(ntok - 1) then ntok tokens {ue(run), ue(|level| - 1),
-sign} in zigzag order. Coefficient = clamp16(level * qscale * (8 + u + v)).
+bit 5 = Y0); per coded block its tokens in zigzag order, each the joint code of (last, run,
+|level|) (tools/k64v_vlc.py: canonical codes of at most 10 bits, trained by
+tools/k64vid_vlc.py) then the sign bit, or the escape code then last (1 bit), ue(run),
+ue(|level| - 1), sign; the token with last = 1 ends the block. Coefficient =
+clamp16(level * qscale * (8 + u + v)).
 
-File (big-endian): 64-byte header {'K64V', u16 version 3, u16 flags, u16 width,
+File (big-endian): 64-byte header {'K64V', u16 version 4, u16 flags, u16 width,
 u16 height, u32 fps 16.16, u32 frames, u32 audio rate (0 none), u16 channels, u16 npred
 (audio predictors), u32 max packet, u32 first packet size, u32 max audio frames per
 packet}, the audio codebook (npred x 16 s16, Q11, as in .k64a), then one packet per frame,
@@ -38,10 +44,15 @@ FNV-1a of the decoded Y, U, V planes, u32 FNV-1a of the decoded audio samples (s
 big-endian bytes), 12 bytes 0}, VADPCM frames (9 bytes per 16 samples, padded to 16),
 bitstream (padded to 16). The packet of video frame f carries the audio frames that end by
 sample round((f + 1) * rate / fps); the decoder state carries over from packet to packet.
+Stereo (channels 2): one codebook per channel (left, then right, npred each), and in each
+packet the left channel's VADPCM frames followed by the right's (the same count, audio frames
+and max audio frames are per channel; the padding to 16 comes after both); the audio FNV-1a
+covers the left samples then the right ones.
 """
 import argparse, os, struct, sys, wave
 import numpy as np
 import k64adpcm
+from k64v_vlc import VLC
 
 # ---- transform, defined by the RSP arithmetic ---------------------------------------------
 def _basis():
@@ -120,14 +131,53 @@ def tokens(level_zz):
         else: out.append((run, int(l))); run = 0
     return out
 
+# Coefficient code (v4): canonical codes of tools/k64v_vlc.py, {length, last, run, |level|}
+# in code order, |level| 0 the escape.
+def _canon():
+    code, prev, out = 0, None, {}
+    for ln, last, run, lvl in VLC:
+        if prev is not None: code = (code + 1) << (ln - prev)
+        prev = ln
+        out[(last, run, lvl) if lvl else 'esc'] = (code, ln)
+    return out
+CODE = _canon()
+ESC = CODE['esc']
+# bits of a token by [last, run, |level|] (code + sign), 0: escape
+TOKLEN = np.zeros((2, 64, 257), dtype=np.int64)
+for (_last, _run, _lvl), (_c, _n) in ((k, v) for k, v in CODE.items() if k != 'esc'):
+    TOKLEN[_last, _run, _lvl] = _n + 1
+
 def tok_bits(toks):
-    if not toks: return 0
-    return ue_len(len(toks) - 1) + sum(ue_len(r) + ue_len(abs(l) - 1) + 1 for r, l in toks)
+    n = len(toks)
+    return sum(int(TOKLEN[int(t == n - 1), r, min(abs(l), 256)]) or
+               ESC[1] + 1 + ue_len(r) + ue_len(abs(l) - 1) + 1 for t, (r, l) in enumerate(toks))
+
+def _ue_len_np(v):
+    return 2 * np.frexp(v + 1)[1] - 1                # frexp exponent = bit length
+
+def block_bits(zz):
+    """tok_bits(tokens(z)) for every row of zz ((n, 64) zigzag levels), vectorised."""
+    nz = zz != 0
+    idx = np.arange(64)
+    last = np.maximum.accumulate(np.where(nz, idx, -1), axis=1)          # last nonzero at or before i
+    prev = np.concatenate([np.full((len(zz), 1), -1), last[:, :-1]], 1)   # ... strictly before i
+    run = np.clip(idx - prev - 1, 0, 63)
+    lvl = np.abs(zz)
+    islast = nz & (idx == last[:, -1:])
+    tl = TOKLEN[islast.astype(np.int64), run, np.minimum(lvl, 256)]
+    esc = ESC[1] + 1 + _ue_len_np(run) + _ue_len_np(np.maximum(lvl - 1, 0)) + 1
+    return np.where(nz, np.where(tl > 0, tl, esc), 0).sum(1)
 
 def write_block(bw, toks):
-    bw.ue(len(toks) - 1)
-    for r, l in toks:
-        bw.ue(r); bw.ue(abs(l) - 1); bw.put(1 if l < 0 else 0, 1)
+    n = len(toks)
+    for t, (r, l) in enumerate(toks):
+        last = int(t == n - 1)
+        c = CODE.get((last, r, abs(l)))
+        if c:
+            bw.put(*c)
+        else:                                       # escape: last, ue(run), ue(|level| - 1)
+            bw.put(*ESC); bw.put(last, 1); bw.ue(r); bw.ue(abs(l) - 1)
+        bw.put(1 if l < 0 else 0, 1)
 
 # ---- frames -------------------------------------------------------------------------------
 def rgb_to_yuv(rgb):
@@ -171,27 +221,91 @@ def motion_search(sy, ry, rng):
     pad = np.pad(ry.astype(np.float64), rng, constant_values=1e7)   # outside: never chosen
     best = np.full((mbh, mbw), np.inf)
     mv = np.zeros((mbh, mbw, 2), dtype=np.int64)
+    nx = 2 * rng + 1
     for dy in range(-rng, rng + 1):
-        for dx in range(-rng, rng + 1):
-            sh = pad[rng + dy:rng + dy + h, rng + dx:rng + dx + w]
-            sad = np.abs(sy - sh).reshape(mbh, 16, mbw, 16).sum(axis=(1, 3)) + 4 * (abs(dx) + abs(dy))
+        # every dx of this row at once: (nx, h, w) windows of the padded reference
+        win = np.lib.stride_tricks.sliding_window_view(pad[rng + dy:rng + dy + h], w, axis=1)
+        sads = np.abs(sy - win.transpose(1, 0, 2)).reshape(nx, mbh, 16, mbw, 16).sum(axis=(2, 4))
+        for i, dx in enumerate(range(-rng, rng + 1)):
+            sad = sads[i] + 4 * (abs(dx) + abs(dy))
             better = sad < best
             best = np.where(better, sad, best)
             mv[better] = (dx, dy)
     return mv
 
-def mc_block(planes, mx, my, dx, dy):
+def mc_src(mx, my, dx, dy, half):
+    """Source of a motion vector: ((x, y, frac) luma, (x, y, frac) chroma), frac = fx << 1 | fy.
+    Whole pixels: chroma moves by (dx >> 1, dy >> 1). Half-pel: (dx, dy) in half luma pixels,
+    the chroma vector is (dx >> 1, dy >> 1) in half chroma pixels."""
+    if not half:
+        return (mx * 16 + dx, my * 16 + dy, 0), (mx * 8 + (dx >> 1), my * 8 + (dy >> 1), 0)
+    cx, cy = dx >> 1, dy >> 1
+    return ((mx * 16 + (dx >> 1), my * 16 + (dy >> 1), (dx & 1) << 1 | (dy & 1)),
+            (mx * 8 + (cx >> 1), my * 8 + (cy >> 1), (cx & 1) << 1 | (cy & 1)))
+
+def mc_inside(src, w, h):
+    """Both sources, with the extra column / row of a fraction, lie inside the frame."""
+    (x, y, f), (cx, cy, cf) = src
+    return (x >= 0 and y >= 0 and x + 16 + (f >> 1) <= w and y + 16 + (f & 1) <= h and
+            cx >= 0 and cy >= 0 and cx + 8 + (cf >> 1) <= w // 2 and cy + 8 + (cf & 1) <= h // 2)
+
+def interp(p, x, y, n, f):
+    """n x n block at (x, y) of plane p with fraction f: copy, (a + b + 1) >> 1 with the right
+    or lower neighbour, or (a + b + c + d + 2) >> 2 (the RSP's vmulf / vmacf rounding)."""
+    a = p[y:y + n, x:x + n]
+    if f == 0: return a
+    if f == 3:
+        return (a + p[y:y + n, x + 1:x + n + 1] + p[y + 1:y + n + 1, x:x + n] +
+                p[y + 1:y + n + 1, x + 1:x + n + 1] + 2) >> 2
+    bx, by = f >> 1, f & 1
+    return (a + p[y + by:y + by + n, x + bx:x + bx + n] + 1) >> 1
+
+def mc_block(planes, mx, my, dx, dy, half=False):
     """Prediction (6, 8, 8) of macroblock (mx, my) from the planes displaced by (dx, dy)."""
     y, u, v = planes
+    (lx, ly, lf), (cx, cy, cf) = mc_src(mx, my, dx, dy, half)
     out = np.empty((6, 8, 8), dtype=np.int64)
-    ly = y[my * 16 + dy:my * 16 + dy + 16, mx * 16 + dx:mx * 16 + dx + 16]
-    out[:4] = ly.reshape(2, 8, 2, 8).transpose(0, 2, 1, 3).reshape(4, 8, 8)
-    cy, cx = my * 8 + (dy >> 1), mx * 8 + (dx >> 1)
-    out[4] = u[cy:cy + 8, cx:cx + 8]
-    out[5] = v[cy:cy + 8, cx:cx + 8]
+    out[:4] = interp(y, lx, ly, 16, lf).reshape(2, 8, 2, 8).transpose(0, 2, 1, 3).reshape(4, 8, 8)
+    out[4] = interp(u, cx, cy, 8, cf)
+    out[5] = interp(v, cx, cy, 8, cf)
     return out
 
-def encode_frame(src, ref, q, is_p, lam, rng=12):
+def halfpel_refine(sy, ry, mv):
+    """Half-pel refinement of whole-pixel vectors: the 8 half-pel neighbours of each, on
+    interpolated luma SAD (+ the same length penalty). Returns vectors in half pixels."""
+    # All macroblocks at once per neighbour (same order and test as mc_src / mc_inside / interp).
+    h, w = sy.shape
+    mbh, mbw = h // 16, w // 16
+    cur = sy.reshape(mbh, 16, mbw, 16).transpose(0, 2, 1, 3).reshape(-1, 16, 16)
+    mx = np.tile(np.arange(mbw), mbh)
+    my = np.repeat(np.arange(mbh), mbw)
+    bx, by = 2 * mv[..., 0].reshape(-1), 2 * mv[..., 1].reshape(-1)
+    best = np.full(len(mx), np.inf)
+    out = np.stack([bx, by], 1)
+    k16 = np.arange(16)
+    for ey in (0, -1, 1):
+        for ex in (0, -1, 1):
+            dx, dy = bx + ex, by + ey
+            lx, ly, fx, fy = mx * 16 + (dx >> 1), my * 16 + (dy >> 1), dx & 1, dy & 1
+            cx, cy = dx >> 1, dy >> 1
+            ux, uy, cfx, cfy = mx * 8 + (cx >> 1), my * 8 + (cy >> 1), cx & 1, cy & 1
+            ok = ((lx >= 0) & (ly >= 0) & (lx + 16 + fx <= w) & (ly + 16 + fy <= h) &
+                  (ux >= 0) & (uy >= 0) & (ux + 8 + cfx <= w // 2) & (uy + 8 + cfy <= h // 2))
+            r = np.clip(ly[:, None] + k16, 0, h - 1)[:, :, None]
+            c = np.clip(lx[:, None] + k16, 0, w - 1)[:, None, :]
+            r1, c1 = np.minimum(r + 1, h - 1), np.minimum(c + 1, w - 1)
+            a = ry[r, c]
+            fxb, fyb = fx[:, None, None], fy[:, None, None]
+            p = np.where(fxb & fyb, (a + ry[r, c1] + ry[r1, c] + ry[r1, c1] + 2) >> 2,
+                np.where(fxb, (a + ry[r, c1] + 1) >> 1,
+                np.where(fyb, (a + ry[r1, c] + 1) >> 1, a)))
+            sad = np.abs(cur - p).sum(axis=(1, 2)) + 2 * (np.abs(dx) + np.abs(dy))
+            better = ok & (sad < best)
+            best = np.where(better, sad, best)
+            out[better] = np.stack([dx, dy], 1)[better]
+    return out.reshape(mv.shape)
+
+def encode_frame(src, ref, q, is_p, lam, rng=12, half=True):
     """src: (mbh, mbw, 6, 8, 8) float; ref: same shape uint8 recon or None.
     Returns (bitstream bytes, recon (mbh, mbw, 6, 8, 8) int)."""
     mbh, mbw = src.shape[:2]
@@ -212,44 +326,53 @@ def encode_frame(src, ref, q, is_p, lam, rng=12):
         cand.append(('inter', lev_p, rec_p))
         if rng:
             planes = mb_planes(ref.astype(np.int64), mbh, mbw)
-            mv = motion_search(mb_planes(src, mbh, mbw)[0], planes[0], rng)
-            mp = np.stack([mc_block(planes, mx, my, *mv[my, mx])
+            sy = mb_planes(src, mbh, mbw)[0]
+            mv = motion_search(sy, planes[0], rng)
+            if half: mv = halfpel_refine(sy, planes[0], mv)
+            mp = np.stack([mc_block(planes, mx, my, *mv[my, mx], half)
                            for my in range(mbh) for mx in range(mbw)]).reshape(n, 8, 8)
             lev_m, rec_m = code(flat - mp, mp, False)
             cand.append(('motion', lev_m, rec_m))
+
+    # Per candidate, over all blocks at once: zigzag levels, token bits, the reconstruction
+    # (an uncoded block reconstructs as its base: 128 or the prediction) and the macroblock SSE.
+    nmb = mbh * mbw
+    flat_mb = flat.reshape(nmb, 384)
+    prep = []
+    for name, lev, rec in cand:
+        zz = lev.reshape(n, 64)[:, ZZ_INDEX]
+        coded = (zz != 0).any(1)
+        base = 128 if name == 'intra' else (rf if name == 'inter' else mp)
+        r = np.where(coded[:, None, None], rec, base)
+        bits = block_bits(zz).reshape(nmb, 6).sum(1) + 6
+        sse = ((flat_mb - r.reshape(nmb, 384)) ** 2).sum(1)
+        prep.append((name, zz, r, bits, sse))
+    if is_p:
+        sse_skip = ((flat_mb - rf.reshape(nmb, 384)) ** 2).sum(1)
 
     bw = Bits()
     bw.put(1 if is_p else 0, 1); bw.put(q, 5)
     recon = np.zeros((n, 8, 8), dtype=np.int64)
     pv = (0, 0)
-    for m in range(mbh * mbw):
+    for m in range(nmb):
         if m % mbw == 0: pv = (0, 0)
         sl = slice(m * 6, m * 6 + 6)
         best = None
         if is_p:   # skip: no bits beyond the mode
-            sse = float(((flat[sl] - rf[sl]) ** 2).sum())
-            best = (sse + lam * ue_len(0), 'skip', None, rf[sl], None)
-        for name, lev, rec in cand:
+            best = (float(sse_skip[m]) + lam * ue_len(0), 'skip', None, rf[sl], None)
+        for name, zz, r, bits, sse in prep:
             d = None
             if name == 'motion':
                 d = (int(mv[m // mbw, m % mbw, 0]), int(mv[m // mbw, m % mbw, 1]))
                 if d == (0, 0): continue                # that is inter
                 nbits = ue_len(3) + se_len(d[0] - pv[0]) + se_len(d[1] - pv[1])
-                base = mp[sl]
             else:
                 nbits = ue_len(1 if name == 'inter' else 2) if is_p else 0
-                base = rf[sl] if name == 'inter' else None
-            zz = lev[sl].reshape(6, 64)[:, ZZ_INDEX]
-            toks = [tokens(z) for z in zz]
-            nbits += 6 + sum(tok_bits(t) for t in toks)
-            # an uncoded block reconstructs as its base (128 or the prediction)
-            r = rec[sl].copy()
-            for k in range(6):
-                if not toks[k]: r[k] = 128 if name == 'intra' else base[k]
-            sse = float(((flat[sl] - r) ** 2).sum())
-            j = sse + lam * nbits
-            if best is None or j < best[0]: best = (j, name, toks, r, d)
-        _, name, toks, r, d = best
+            nbits += int(bits[m])
+            j = float(sse[m]) + lam * nbits
+            if best is None or j < best[0]: best = (j, name, zz, r[sl], d)
+        _, name, zz, r, d = best
+        toks = [tokens(z) for z in zz[sl]] if zz is not None else None
         if is_p: bw.ue({'skip': 0, 'inter': 1, 'intra': 2, 'motion': 3}[name])
         if d is not None:
             bw.se(d[0] - pv[0]); bw.se(d[1] - pv[1])
@@ -268,14 +391,16 @@ def encode_audio(pcm, nframes, npred):
     """VADPCM: (codebook bytes, frames bytes, decoded samples) for the whole clip."""
     x = [int(v) for v in pcm] + [0] * (nframes * 16 - len(pcm))
     book = k64adpcm.design_book(x, nframes, npred)
-    state, frames, dec = [0] * 8, bytearray(), []
+    # greedy frame encoder (the C kernel when there is a host compiler, else Python); the
+    # decoded samples come from the reference decoder, which is what the encoder targets
+    ctls, nibs, _ = k64adpcm.encode_all(x, nframes, book)
+    frames = bytearray()
     for f in range(nframes):
-        _, ctl, nib, d = k64adpcm.encode_frame(x[f * 16:f * 16 + 16], state, book)
-        frames.append(ctl)
+        frames.append(ctls[f])
+        nib = nibs[f * 16:f * 16 + 16]
         for j in range(0, 16, 2):
             frames.append((nib[j] & 15) << 4 | (nib[j + 1] & 15))
-        dec += d
-        state = d[8:]
+    dec, _ = decode_audio(book, frames, [0] * 8)
     cb = b''.join(struct.pack('>16h', *(p0 + p1)) for p0, p1 in book)
     return cb, bytes(frames), dec
 
@@ -302,9 +427,10 @@ def fnv1a_s16(samples):
 
 def load_wav(path):
     with wave.open(path, 'rb') as w:
-        if w.getsampwidth() != 2 or w.getnchannels() != 1:
-            sys.exit("k64vid: audio must be 16-bit mono WAV")
-        return w.getframerate(), np.frombuffer(w.readframes(w.getnframes()), dtype='<i2').astype(np.int64)
+        if w.getsampwidth() != 2 or w.getnchannels() not in (1, 2):
+            sys.exit("k64vid: audio must be 16-bit mono or stereo WAV")
+        pcm = np.frombuffer(w.readframes(w.getnframes()), dtype='<i2').astype(np.int64)
+        return w.getframerate(), pcm.reshape(-1, 2) if w.getnchannels() == 2 else pcm
 
 # ---- reference decoder (independent of the encoder state: parses the file) ----------------
 class BitReader:
@@ -328,28 +454,53 @@ def yuv_to_rgb(y, u, v):
     r = y + 1.402 * v; g = y - 0.344 * u - 0.714 * v; b = y + 1.772 * u
     return np.clip(np.stack([r, g, b], -1) + 0.5, 0, 255).astype(np.uint8)
 
+DEC = {v: k for k, v in CODE.items()}
+
+def vlc_read(br):
+    """(last, run, |level|) of the next token, sign not read."""
+    c = n = 0
+    while (c, n) not in DEC:
+        c = c << 1 | br.get(1); n += 1
+        if n > 10: raise ValueError("bad coefficient code")
+    k = DEC[(c, n)]
+    if k != 'esc': return k
+    last = br.get(1)
+    return last, br.ue(), br.ue() + 1
+
 def decode_file(path, outdir=None):
     data = open(path, 'rb').read()
-    magic, ver, _, w, h, fps, nframes, rate, ch, npred, maxp, size, maxaf = \
+    magic, ver, flags, w, h, fps, nframes, rate, ch, npred, maxp, size, maxaf = \
         struct.unpack('>4sHHHHIIIHHIII', data[:40])
-    if magic != b'K64V' or ver != 3: sys.exit("k64vid: not a K64V v3 file")
-    book = []
-    for i in range(npred):
-        e = struct.unpack('>16h', data[64 + 32 * i:96 + 32 * i])
-        book.append((list(e[:8]), list(e[8:])))
-    astate = [0] * 8
+    if magic != b'K64V' or ver != 4: sys.exit("k64vid: not a K64V v4 file")
+    if flags & ~1: sys.exit("k64vid: unknown header flags %#x" % flags)
+    half = bool(flags & 1)
+    nch = ch if rate else 0
+    if rate and ch not in (1, 2): sys.exit("k64vid: %d audio channels" % ch)
+    books = []
+    for c in range(nch):
+        book = []
+        for i in range(npred):
+            o = 64 + 32 * (c * npred + i)
+            e = struct.unpack('>16h', data[o:o + 32])
+            book.append((list(e[:8]), list(e[8:])))
+        books.append(book)
+    astate = [[0] * 8 for _ in range(nch)]
     mbh, mbw = h // 16, w // 16
     ref = np.zeros((mbh, mbw, 6, 8, 8), dtype=np.int64)
-    pos, bad = 64 + 32 * npred, 0
+    pos, bad = 64 + 32 * npred * nch, 0
     zz = np.array(ZIGZAG)
     for f in range(nframes):
         nxt, nbits, naf, crc, acrc = struct.unpack('>IIIII', data[pos:pos + 20])
         astart = pos + 32
         if naf > maxaf: raise ValueError("audio frames over the header's maximum")
-        smp, astate = decode_audio(book, data[astart:astart + naf * 9], astate)
-        if fnv1a_s16(smp) != acrc:
+        smp = []
+        for c in range(nch):
+            o = astart + c * naf * 9
+            s, astate[c] = decode_audio(books[c], data[o:o + naf * 9], astate[c])
+            smp += s
+        if nch and fnv1a_s16(smp) != acrc:
             bad += 1; print("frame %d audio crc mismatch" % f)
-        bits = data[astart + (naf * 9 + 15) // 16 * 16:][:nbits]
+        bits = data[astart + (max(nch, 1) * naf * 9 + 15) // 16 * 16:][:nbits]
         br = BitReader(bits)
         is_p = br.get(1); q = br.get(5)
         step = q * WEIGHT
@@ -363,9 +514,9 @@ def decode_file(path, outdir=None):
                 prev = ref[my, mx]
                 if mode == 3:
                     dx, dy = pv[0] + br.se(), pv[1] + br.se()
-                    if not (0 <= mx * 16 + dx <= w - 16 and 0 <= my * 16 + dy <= h - 16):
+                    if not mc_inside(mc_src(mx, my, dx, dy, half), w, h):
                         raise ValueError("motion vector points outside the frame")
-                    prev = mc_block(planes, mx, my, dx, dy)
+                    prev = mc_block(planes, mx, my, dx, dy, half)
                     pv = (dx, dy)
                 else:
                     pv = (0, 0)
@@ -377,11 +528,11 @@ def decode_file(path, outdir=None):
                     if not cbp & (0x20 >> k):
                         cur[my, mx, k] = base; continue
                     lev = np.zeros((8, 8), dtype=np.int64)
-                    i = -1
-                    for _ in range(br.ue() + 1):
-                        i += br.ue() + 1
-                        l = br.ue() + 1
+                    i, last = -1, 0
+                    while not last:
+                        last, r, l = vlc_read(br)
                         if br.get(1): l = -l
+                        i += r + 1
                         if i > 63: raise ValueError("coefficient index past 63")
                         lev[zz[i][0], zz[i][1]] = l
                     cur[my, mx, k] = np.clip(idct(dequant(lev, step)[None])[0] + base, 0, 255)
@@ -398,21 +549,28 @@ def decode_file(path, outdir=None):
     print("k64vid: decoded %d frames, %d crc mismatches" % (nframes, bad))
     return bad
 
-def encode(frames, nframes, fps, rate=0, pcm=None, q=8, gop=48, rd=0.85, search=12, npred=4):
+def encode(frames, nframes, fps, rate=0, pcm=None, q=8, gop=48, rd=0.85, search=12, npred=4, half=True):
     """Encode nframes RGB frames (iterable of uint8 [h, w, 3] arrays, w and h multiples of 16)
-    and optional mono s16 audio (pcm: int array at rate Hz) into K64V file bytes.
+    and optional s16 audio (pcm: int array at rate Hz, [n] mono or [n, 2] stereo) into K64V file bytes.
     Returns (bytes, stats dict)."""
     lam = rd * q * q                     # SSE per bit; the step is q in pixel units
 
     # Audio frames of video frame f: those that end by sample round((f + 1) * rate / fps); the
     # last packet takes the rest (the tail padded with silence to a whole frame).
-    cb, aframes, adec, af_end = b'', b'', [], []
+    # Stereo pcm: [n, 2] (left, right); each channel gets its own codebook and VADPCM frames.
+    cb, achan, af_end, nch = b'', [], [], 0
     if pcm is not None:
         pcm = np.asarray(pcm, dtype=np.int64)
+        chans = [pcm] if pcm.ndim == 1 else [pcm[:, c] for c in range(pcm.shape[1])]
+        nch = len(chans)
+        if nch not in (1, 2): raise ValueError("k64vid: audio must be mono or stereo")
         ends = [int(round((f + 1) * rate / fps)) // 16 for f in range(nframes)]
-        ends[-1] = max(ends[-1], (len(pcm) + 15) // 16)
+        ends[-1] = max(ends[-1], (len(chans[0]) + 15) // 16)
         af_end = ends
-        cb, aframes, adec = encode_audio(pcm, ends[-1], npred)
+        for c in chans:
+            ccb, cfr, cdec = encode_audio(c, ends[-1], npred)
+            cb += ccb
+            achan.append((cfr, cdec))
     packets, ref, sse = [], None, 0.0
     w = h = None
     for f, rgb in enumerate(frames):
@@ -422,15 +580,15 @@ def encode(frames, nframes, fps, rate=0, pcm=None, q=8, gop=48, rd=0.85, search=
             if w % 16 or h % 16: raise ValueError("k64vid: frame size must be a multiple of 16")
         elif rgb.shape[:2] != (h, w): raise ValueError("k64vid: frame %d has a different size" % f)
         src = mb_blocks(*rgb_to_yuv(rgb))
-        bits, ref = encode_frame(src, ref, q, f % gop != 0, lam, search)
+        bits, ref = encode_frame(src, ref, q, f % gop != 0, lam, search, half)
         crc = fnv1a(*mb_planes(ref, h // 16, w // 16))
         sse += float(((src - ref) ** 2).sum())
         aud, naf, acrc = b'', 0, 0
         if pcm is not None:
             f0 = af_end[f - 1] if f else 0
             naf = af_end[f] - f0
-            aud = aframes[f0 * 9:af_end[f] * 9]
-            acrc = fnv1a_s16(adec[f0 * 16:af_end[f] * 16])
+            aud = b''.join(cfr[f0 * 9:af_end[f] * 9] for cfr, _ in achan)
+            acrc = fnv1a_s16([s for _, cdec in achan for s in cdec[f0 * 16:af_end[f] * 16]])
         aud += b'\0' * (-len(aud) % 16)
         body = aud + bits
         body += b'\0' * (-len(body) % 16)
@@ -439,21 +597,24 @@ def encode(frames, nframes, fps, rate=0, pcm=None, q=8, gop=48, rd=0.85, search=
     if len(packets) != nframes: raise ValueError("k64vid: got %d frames, expected %d" % (len(packets), nframes))
 
     sizes = [32 + len(p[4]) for p in packets]
-    npred = len(cb) // 32
-    out = bytearray(struct.pack('>4sHHHHIIIHHIII', b'K64V', 3, 0, w, h, int(round(fps * 65536)),
-                                len(packets), rate if pcm is not None else 0, 1 if pcm is not None else 0,
+    npred = len(cb) // 32 // max(nch, 1)
+    out = bytearray(struct.pack('>4sHHHHIIIHHIII', b'K64V', 4, 1 if half else 0, w, h, int(round(fps * 65536)),
+                                len(packets), rate if pcm is not None else 0, nch,
                                 npred, max(sizes), sizes[0], max(p[1] for p in packets)))
     out += b'\0' * (64 - len(out)) + cb
     for i, (nbits, naf, crc, acrc, body) in enumerate(packets):
         nxt = sizes[i + 1] if i + 1 < len(packets) else 0
         out += struct.pack('>IIIII12x', nxt, nbits, naf, crc, acrc) + body
     tot = sum(p[0] for p in packets)
-    st = dict(width=w, height=h, frames=len(packets), video_bytes=tot, audio_bytes=len(aframes),
-              file_bytes=len(out), psnr=10 * np.log10(255 ** 2 * len(packets) * w * h * 1.5 / max(sse, 1e-9)))
+    st = dict(width=w, height=h, frames=len(packets), video_bytes=tot, audio_bytes=sum(len(c[0]) for c in achan),
+              channels=nch, file_bytes=len(out), psnr=10 * np.log10(255 ** 2 * len(packets) * w * h * 1.5 / max(sse, 1e-9)))
     if pcm is not None:
-        x = pcm.astype(np.float64)
-        d = np.array(adec[:len(pcm)], dtype=np.float64)
-        st['audio_snr'] = 10 * np.log10((x ** 2).sum() / max(((x - d) ** 2).sum(), 1e-9))
+        sig = err = 0.0
+        for c, (_, cdec) in zip(chans, achan):
+            x = c.astype(np.float64)
+            d = np.array(cdec[:len(c)], dtype=np.float64)
+            sig += (x ** 2).sum(); err += ((x - d) ** 2).sum()
+        st['audio_snr'] = 10 * np.log10(sig / max(err, 1e-9))
     return bytes(out), st
 
 def main():
@@ -467,6 +628,7 @@ def main():
     ap.add_argument('--q', type=int, default=8, help='quantiser scale 1..31 (higher = smaller, blurrier)')
     ap.add_argument('--gop', type=int, default=48, help='frames between I frames')
     ap.add_argument('--search', type=int, default=12, help='motion search range in pixels (0: no motion vectors)')
+    ap.add_argument('--no-halfpel', action='store_true', help='whole-pixel motion vectors only (header flag 0)')
     ap.add_argument('--audio')
     ap.add_argument('--npred', type=int, default=4, help='VADPCM predictors 1..8')
     a = ap.parse_args()
@@ -478,7 +640,7 @@ def main():
     rate, pcm = load_wav(a.audio) if a.audio else (0, None)
     frames = (np.asarray(Image.open(os.path.join(a.frames, n)).convert('RGB')) for n in names)
     try:
-        out, st = encode(frames, len(names), a.fps, rate, pcm, a.q, a.gop, a.rd, a.search, a.npred)
+        out, st = encode(frames, len(names), a.fps, rate, pcm, a.q, a.gop, a.rd, a.search, a.npred, not a.no_halfpel)
     except ValueError as e:
         sys.exit(str(e))
     with open(a.out, 'wb') as fo: fo.write(out)

@@ -6,7 +6,8 @@
 // vertex cache, so each vertex is transformed and lit once.
 //
 // A toggles lighting (off = the vertex colors as they are); it also flips by itself every
-// 256 frames so a headless run logs the RSP cost of both.
+// 256 frames so a headless run logs the RSP cost of both. B toggles flat shading
+// (K64_KGFX_FLAT: each triangle takes its first vertex's colour, the sphere turns faceted).
 #include <k64/k64.h>
 
 #define UNIT     256                      // model units per world unit
@@ -71,6 +72,8 @@ static void object_model(k64_mat4_t *model, u32 o, float ang) {
   k64_mat4_mul(model, &tr, &tmp);
 }
 
+static bool flat;
+
 static void draw(const k64_mat4_t *viewproj, float ang, bool lit) {
   // world-space lights, slowly circling
   k64_kgfx_light_t lt[2] = {
@@ -80,7 +83,8 @@ static void draw(const k64_mat4_t *viewproj, float ang, bool lit) {
   k64_kgfx_list_t l;
   k64_kgfx_begin(&l, list_buf, K64_ARRAY_LEN(list_buf));
   k64_kgfx_viewport(&l, &vp);
-  k64_kgfx_geommode(&l, K64_TRI_SHADE | K64_TRI_Z, 0, K64_KGFX_CULL_BACK | (lit ? K64_KGFX_LIGHTING : 0));
+  k64_kgfx_geommode(&l, K64_TRI_SHADE | K64_TRI_Z, 0, K64_KGFX_CULL_BACK | (lit ? K64_KGFX_LIGHTING : 0) |
+                    (flat ? K64_KGFX_FLAT : 0));
   for (u32 o = 0; o < NOBJ; o++) {
     k64_mat4_t model, mvp, sc, m;
     object_model(&model, o, ang);
@@ -152,7 +156,7 @@ int main(void) {
 
     k64_text_printf(8, 8, 0xFFFFFFFF, "kestrel64-sdk  06 lighting  %s", lit ? "on" : "off");
     k64_text_printf(8, 208, 0xFFE040FF, "tris %u  cpu %5u us  rsp %5u us", tris, cpu_us, rsp_us);
-    k64_text_printf(8, 220, 0xFFE040FF, "rdp %6u clk   A: toggle light", rdp_clk);
+    k64_text_printf(8, 220, 0xFFE040FF, "rdp %6u clk   A: light  B: flat", rdp_clk);
     k64_pad_poll_end();
     k64_rdp_wait_idle();
     rdp_clk = (k64_rdp_clock() - c0) & 0xFFFFFF;
@@ -161,5 +165,6 @@ int main(void) {
       k64_printf("[06] frame %u light %s tris %u cpu %u us rsp %u us rdp %u clk\n", frame,
                  lit ? "on" : "off", tris, cpu_us, rsp_us, rdp_clk);
     if ((k64_pads[0].pressed & K64_PAD_A) || (frame & 255) == 255) lit = !lit;
+    if (k64_pads[0].pressed & K64_PAD_B) flat = !flat;
   }
 }

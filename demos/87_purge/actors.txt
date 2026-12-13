@@ -1,0 +1,44 @@
+# Demo 87 actor kinds (k64bake.py bsp --actors): NAME SPRITE FRAMES ROT [map thing types].
+# The game draws these itself; map things of the listed types are its to spawn.
+# monsters: walk A-D, attack, pain, death (last frame = corpse)
+zombie   POSS ABCDEFGHIJKL   8 3004
+shotguy  SPOS ABCDEFGHIJKL   8 9
+chainguy CPOS ABCDEFGHIJKLMN 8 65
+imp      TROO ABCDEFGHIJKLM  8 3001
+demon    SARG ABCDEFGHIJKLMN 8 3002,58
+barrel   BAR1 AB             1 2035
+bexp     BEXP ABCDE          1
+# pickups
+clip     CLIP A    1 2007
+ammo     AMMO A    1 2048
+shells   SHEL A    1 2008
+sbox     SBOX A    1 2049
+stim     STIM A    1 2011
+medi     MEDI A    1 2012
+bon1     BON1 ABCD 1 2014
+bon2     BON2 ABCD 1 2015
+arm1     ARM1 AB   1 2018
+arm2     ARM2 AB   1 2019
+soul     SOUL ABCD 1 2013
+shot     SHOT A    1 2001
+sgn2     SGN2 A    1 82
+mgun     MGUN A    1 2002
+bpak     BPAK A    1 8
+csaw     CSAW A    1 2005
+bkey     BKEY AB   1 5
+ykey     YKEY AB   1 6
+rkey     RKEY AB   1 13
+bsku     BSKU AB   1 40
+ysku     YSKU AB   1 39
+rsku     RSKU AB   1 38
+# effects
+ball     BAL1 ABCDE 1
+puff     PUFF ABCD  1
+blood    BLUD ABC   1
+# weapons (screen overlays)
+pistol   PISG ABCDE 1
+pistolf  PISF A     1
+shotgun  SHTG ABCD  1
+shotgunf SHTF AB    1
+chaingun CHGG AB    1
+chaingf  CHGF AB    1

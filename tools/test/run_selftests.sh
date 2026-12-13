@@ -8,7 +8,7 @@ SDK=$(cd "$(dirname "$0")/../.." && pwd)
 BUILD=${1:-$SDK/build}
 [ $# -gt 0 ] && shift
 DEMOS=${*:-"04_rsp 17_timers 18_threads 19_pack 20_fonts 21_particles 22_music 23_impostor \
-26_romfs 27_tpak 28_joybus 29_video 30_texfmt 31_memfill"}
+26_romfs 27_tpak 28_joybus 29_video 30_texfmt 31_memfill 33_math 34_modelclips 36_heap 37_stream 43_audio 38_sprites 39_usbdebug 40_materials 82_circuit 46_sprites 47_sdf 69_rdpext 78_k2d"}
 INSN=${K64_TEST_INSN:-1500000000}
 OUT=${TMPDIR:-/tmp}/k64_selftest
 mkdir -p "$OUT"
@@ -26,6 +26,8 @@ for d in $DEMOS; do
       env="$env KESTREL_TPAK_ROM3=$gb/mbc5.gb KESTREL_TPAK_ROM4=$gb/mbc2.gb" ;;
     29_video)  # plays the whole clip twice before the verdict
       insn=$((INSN * 3)) ;;
+    43_audio)  # stereo, seek, preload and RSP/CPU decoder checks, about 500 audio ticks in a row
+      insn=$((INSN * 2)) ;;
   esac
   t0=$(date +%s)
   env $env LOG_LINES=2000 sh "$SDK/tools/run_kestrel.sh" "$rom" "$OUT/$d.png" "$insn" > "$OUT/$d.log" 2>&1

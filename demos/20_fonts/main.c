@@ -1,6 +1,6 @@
 // Demo 20 — proportional fonts: antialiased + kerned Lato at 16 and 12 px, the 1-bit m5x7
 // pixel font, word-wrapped boxes in three alignments, UTF-8 (Latin-1), color codes, shadow.
-// Self-test on the layout rules, then the RDP cost of a paragraph.
+// Self-test on the layout rules, then the cost of the text scene from the CPU and through the RSP.
 #include <k64/k64.h>
 
 extern const u8 lato16[], lato12[], pixel[];
@@ -70,6 +70,40 @@ static void scene(void) {
   k64_font_box(&f12, 12, 170, 296, K64_ALIGN_CENTER, 0xFFFFFFFF,
                "Centered text, \x02" "colored words\x01 and \x03" "codes\x01, wrapped to a 296 px box.", true);
   k64_font_draw(&fpx, 12, 210, 0x80FF80FF, "m5x7 pixel font: 1-bit, alpha compare, no fb read");
+  k64_text_draw(12, 224, 0xFFFF40FF, "built-in 8x8 text, 2 lines?\nno: one");
+}
+
+static u64 list_buf[16] K64_ALIGN(16);
+static u64 sub_buf[128] K64_ALIGN(16);
+static bool sub_ready;
+static u8 text_mem[20000] K64_ALIGN(16);
+static k64_textbuf_t text_buf;
+
+// The scene through the RSP. Its text does not change, so it is recorded once into a sublist with
+// its records, and every frame costs the CPU one CALL.
+static void scene_record(k64_kgfx_list_t *l) {
+  if (!sub_ready) {
+    k64_kgfx_list_t sub;
+    k64_kgfx_begin(&sub, sub_buf, K64_ARRAY_LEN(sub_buf));
+    k64_textbuf_reset(&text_buf);
+    k64_font_target(&sub, &text_buf);
+    scene();
+    k64_font_target(NULL, NULL);
+    k64_kgfx_ret(&sub);
+    k64_dcache_writeback(sub_buf, sizeof sub_buf);
+    sub_ready = true;
+  }
+  k64_kgfx_begin(l, list_buf, K64_ARRAY_LEN(list_buf));
+  k64_kgfx_call(l, sub_buf);
+  k64_kgfx_end(l);
+}
+
+static void scene_finish(k64_kgfx_list_t *l) {
+  k64_kgfx_run(l);
+  k64_kgfx_wait();
+  k64_rdp_forget();
+  k64_rmode_forget();
+  k64_tex_tmem_forget();
 }
 
 int main(void) {
@@ -77,6 +111,8 @@ int main(void) {
   k64_rdp_init();
   k64_font_set_palette(1, 0x60FF60FF);
   k64_font_set_palette(2, 0xFF8040FF);
+  k64_text_init();
+  k64_textbuf_init(&text_buf, text_mem, sizeof text_mem);
   self_test();
   k64_printf("[20_fonts] self-test %s (%u failures)\n", fails ? "FAIL" : "PASS", fails);
 
@@ -97,7 +133,18 @@ int main(void) {
       k64_printf("[20_fonts] scene: %u glyph rects, cpu %u us, rdp %u gclk (%u us)\n",
                  k64_rdps.stat_prims - st0, us_cpu, gclk, gclk / 62);
     } else {
-      scene();
+      k64_kgfx_list_t l;
+      k64_rdp_wait_idle();
+      u64 t0 = k64_time();
+      u32 c0 = k64_rdp_clock();
+      scene_record(&l);
+      u32 us_cpu = (u32)k64_ticks_to_us(k64_time() - t0);
+      scene_finish(&l);
+      if (frame == 6) {
+        u32 gclk = (k64_rdp_clock() - c0) & 0xFFFFFF;
+        k64_printf("[20_fonts] scene via RSP: %u bytes, cpu %u us, rdp %u gclk (%u us)\n", text_buf.used, us_cpu, gclk,
+                   gclk / 62);
+      }
     }
     k64_rdp_wait_idle();
     k64_display_show(fb);

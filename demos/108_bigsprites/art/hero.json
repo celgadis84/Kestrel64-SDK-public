@@ -1,0 +1,47 @@
+{
+ "frames": [
+  "hero/idle0.png",
+  "hero/idle1.png",
+  "hero/idle2.png",
+  "hero/idle3.png",
+  "hero/idle4.png",
+  "hero/idle5.png",
+  "hero/run0.png",
+  "hero/run1.png",
+  "hero/run2.png",
+  "hero/run3.png",
+  "hero/run4.png",
+  "hero/run5.png",
+  "hero/run6.png",
+  "hero/run7.png",
+  "hero/jump0.png",
+  "hero/jump1.png",
+  "hero/jump2.png",
+  "hero/hurt0.png",
+  "hero/hurt1.png"
+ ],
+ "colors": 255,
+ "trim": true,
+ "pitch": "auto",
+ "mirror": "h",
+ "swaps": [
+  {
+   "name": "red",
+   "hue": 150,
+   "sat": 1.1,
+   "only_hue": [
+    190,
+    250
+   ]
+  },
+  {
+   "name": "green",
+   "hue": -95,
+   "sat": 1.0,
+   "only_hue": [
+    190,
+    250
+   ]
+  }
+ ]
+}

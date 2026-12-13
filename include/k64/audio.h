@@ -30,14 +30,28 @@
 // keeps the queue fed: 32000 Hz -> 544).
 void k64_audio_init(u32 rate, u32 frames);
 u32  k64_audio_rate(void);              // actual rate (the DAC divider rounds)
+// Frames of the buffer handed out last (k64_audio_next: the init size; _next_var: its pick).
 u32  k64_audio_frames(void);
 // Next buffer to fill when the AI queue has room, else NULL. Fill, then submit it.
 s16 *k64_audio_next(void);
+// Like k64_audio_next, but sized to what the queue lacks (*frames, a multiple of 4, at most the
+// init size): the time between calls (averaged) and the AI level decide it, so a game at 30 fps
+// or with slow frames stays fed. NULL when the AI queue is full or holds enough. Init with the
+// largest buffer wanted (e.g. 1600 frames at 32 kHz covers 20 fps).
+s16 *k64_audio_next_var(u32 *frames);
+// Calls of k64_audio_next_var that found the AI idle after a first submit (audible gaps).
+u32  k64_audio_gaps(void);
 // Queues the buffer (RDRAM contents: the CPU must have written back what it wrote).
 void k64_audio_submit(s16 *buf);
+// Waits for the queued buffers to finish playing, stops the AI DMA and forgets the buffers:
+// call before freeing the memory they came from (k64_mem_init). The next k64_audio_init
+// allocates new ones.
+void k64_audio_stop(void);
 
 // ---- mixer ------------------------------------------------------------------------------------
+#ifndef K64_MIXER_VOICES                // CMake K64_MIXER_VOICES (the whole build agrees)
 #define K64_MIXER_VOICES 16
+#endif
 #define K64_MIXER_BLOCK  128            // frames per RSP block
 #define K64_NO_LOOP      0xFFFFFFFFu
 
@@ -71,6 +85,13 @@ typedef struct K64_ALIGN(16) {
   u8 in;                                // state slot for the next decode record
   bool ended;                           // one-shot: all frames decoded
   u32 starts;                           // k64_voice_play_adpcm calls (restart check)
+  // Streamed source (frames not in RDRAM as a whole): a decode record reads its frames at
+  // fb[lap] + frame * 9 when fb[lap] is set (else a->frames). `lap` flips each time the stream
+  // wraps to the loop start, so a window per parity holds the end of the sample and the loop
+  // start; the owner stages the frames a list will decode before building it (the loop must be
+  // longer than the frames one list decodes). Cleared by k64_voice_play_adpcm.
+  const u8 *fb[2];
+  u32 lap;
 } k64_adpcm_voice_t;
 
 typedef struct {
@@ -86,7 +107,19 @@ typedef struct {
   u32 left;                             // ADPCM one-shot: samples left from idx
 } k64_voice_t;
 
-typedef struct { k64_voice_t v[K64_MIXER_VOICES]; } k64_mixer_t;
+// aux: effects bus (NULL: none). With it, every block of a list is mixed twice: the voices
+// into `out` as usual, then the voices with a send into `aux` (same frames, volume x send),
+// which an effect (k64/reverb.h) reads after the list ran and adds back into `out`. aux is
+// written for every block (zeros when no voice sends). send: Q15 per voice, 0 = dry only.
+typedef struct {
+  k64_voice_t v[K64_MIXER_VOICES];
+  s16 *aux;                             // frames x 2 like out, 8-byte aligned
+  s16 send[K64_MIXER_VOICES];
+  // k64_mixer_build_ex: cleared before each tick call; a tick that started (or restarted) no
+  // voice may set it, and the block then reuses the previous block's list of playing voices
+  // instead of scanning all of them (voices that stopped are still dropped).
+  bool tick_same;
+} k64_mixer_t;
 
 // Mixer list record, 16 bytes (the RSP format, docs/AUDIO.md).
 typedef union K64_ALIGN(8) {
@@ -128,8 +161,12 @@ u32 k64_mixer_build(k64_mixer_t *m, k64_mixrec_t *recs, u32 cap, s16 *out, u32 f
 // + n of `out`): a sequencer starts, stops and changes voices there, so events land on 128
 // frame boundaries. A voice started in a block plays from that block. Rule: an ADPCM voice's
 // decoder may not be restarted (k64_voice_play_adpcm) in a list after it played in an earlier
-// block of the same list (asserted); start the note in the next list or on another voice.
+// block of the same list (asserted); start the note in the next list, on another voice, or
+// on another decoder that has not played in this list (a voice may change decoder mid-list).
 typedef void (*k64_mixer_tick_fn)(void *ctx, u32 frame, u32 n);
+// Voice segments left out because the record list was full (`cap` too small for the voices,
+// ramps and loop wraps of a list): the voice holds its position for the rest of that block.
+extern u32 k64_mixer_dropped;
 u32 k64_mixer_build_ex(k64_mixer_t *m, k64_mixrec_t *recs, u32 cap, s16 *out, u32 frames,
                        k64_mixer_tick_fn tick, void *ctx);
 // Runs a record list on the CPU (writes the blocks back from D$).
@@ -138,6 +175,12 @@ void k64_mixer_run_cpu(const k64_mixrec_t *recs);
 // returns the record after the END. The decoder blocks' state slots must not be stale in D$
 // (invalidate them if the RSP wrote them). Writes the output back from D$.
 const k64_mixrec_t *k64_adpcm_run_cpu(const k64_mixrec_t *recs);
+
+// Decodes n VADPCM frames (9 bytes each, 16 samples each) with the CPU: `cb` is the codebook
+// (npred x 16 s16), `s` the 8-sample decoder state (in: before the first frame, out: after the
+// last one), `o` receives n * 16 samples. Same arithmetic as the RSP overlay. The caller
+// writes `o` back from D$ when the RSP reads it.
+void k64_adpcm_decode(const s16 *cb, const u8 *frames, u32 n, s16 s[8], s16 *o);
 
 // kgfx ADPCM (when the list has decode records) + AUDIO: runs the record list on the RSP.
 // Clobbers the vertex cache (VTX again before the next TRI). The blocks are in RDRAM when

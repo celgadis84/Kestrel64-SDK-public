@@ -9,6 +9,7 @@
 # .k64a, big-endian: 'K6A1', rate, len, loop_start (0xFFFFFFFF = one-shot), nframes, npred,
 # codebook offset, frames offset, loop_state[8] (s16); codebook (npred x 16 s16) at 48,
 # frames after it (8-aligned).
+import os
 import struct
 import sys
 import wave
@@ -73,10 +74,59 @@ def triples(x, f):
              x[base + j]) for j in range(16)]
 
 
+BIG_BOOK = 16384                    # frames: above this, design_book runs on numpy
+
+
+def _lpc2_sums(r11, r12, r22, c1, c2):
+    det = r11 * r22 - r12 * r12
+    if det <= 1e-9 * (r11 * r22 + 1e-9):
+        a1, a2 = (c1 / r11 if r11 > 0 else 0.0), 0.0
+    else:
+        a1 = (c1 * r22 - c2 * r12) / det
+        a2 = (r11 * c2 - r12 * c1) / det
+    a2 = max(-0.97, min(0.97, a2))
+    lim = (1 - a2) * 0.995
+    return max(-lim, min(lim, a1)), a2
+
+
+def design_book_np(x, nframes, npred, iters=12):
+    """design_book on numpy (same algorithm; float sums in another order, so the book can
+    differ in the last bits): for long inputs, where the Python one takes minutes."""
+    import numpy as np
+    s = np.concatenate([np.zeros(2), np.asarray(x[:nframes * 16], dtype=np.float64)])
+    x0 = s[2:].reshape(nframes, 16)
+    m1 = s[1:-1].reshape(nframes, 16)
+    m2 = s[:-2].reshape(nframes, 16)
+    sums = np.stack([(m1 * m1).sum(1), (m1 * m2).sum(1), (m2 * m2).sum(1),
+                     (m1 * x0).sum(1), (m2 * x0).sum(1)], 1)
+    energy = (x0 * x0).sum(1)
+    order = np.argsort(-energy, kind='stable')
+    preds = []
+    for f in order:
+        if len(preds) == npred:
+            break
+        p = _lpc2_sums(*sums[f])
+        if all(abs(p[0] - q[0]) + abs(p[1] - q[1]) > 0.05 for q in preds):
+            preds.append(p)
+    while len(preds) < npred:
+        preds.append((0.0, 0.0))
+    for _ in range(iters):
+        err = np.stack([((x0 - a1 * m1 - a2 * m2) ** 2).sum(1) for a1, a2 in preds], 1)
+        k = err.argmin(1)
+        preds = [_lpc2_sums(*sums[k == i].sum(0)) if (k == i).any() else p
+                 for i, p in enumerate(preds)]
+    return [book_entry(a1, a2) for a1, a2 in preds]
+
+
 def design_book(x, nframes, npred, iters=12):
     """npred predictors by k-means over frames (assignment by open-loop prediction error,
     centroid = least-squares predictor of the cluster)."""
-    trip = [triples(x, f) for f in range(nframes)]
+    if nframes > BIG_BOOK:
+        try:
+            return design_book_np(x, nframes, npred, iters)
+        except ImportError:
+            pass
+    trip =[triples(x, f) for f in range(nframes)]
     energy = [sum(t[2] * t[2] for t in tr) for tr in trip]
     order = sorted(range(nframes), key=lambda f: -energy[f])
     per = [lpc2(trip[f]) for f in range(nframes)]
@@ -153,6 +203,211 @@ def encode_frame(x16, state, book):
     return best
 
 
+_kernel = None
+_decoder = None
+
+
+def vadpcm_decoder():
+    """k64vadpcm_decode from the same C kernel (libdragon VADPCM stream -> PCM), or None."""
+    _load_kernel()
+    return _decoder
+
+
+def _load_kernel():
+    """The C frame encoder (k64adpcm_enc.c), built once with the host compiler into
+    K64_CACHE (default ~/.cache/k64sdk); None when there is no compiler (K64_ADPCM_PY=1: off)."""
+    global _kernel
+    if _kernel is not None:
+        return _kernel or None
+    _kernel = False
+    if os.environ.get('K64_ADPCM_PY'):
+        return None
+    import ctypes, hashlib, shutil, subprocess
+    import sys, time
+
+    def fail(why):
+        # never fall back to the ~100x slower pure-Python encoder silently
+        msg = '[k64adpcm] native kernel unavailable (%s): using the pure-Python encoder, ~100x slower' % why
+        if os.environ.get('K64_ADPCM_NATIVE'):
+            raise RuntimeError(msg.replace('using the pure-Python encoder, ~100x slower', 'K64_ADPCM_NATIVE set'))
+        sys.stderr.write(msg + '\n')
+        return None
+
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'k64adpcm_enc.c')
+    if not os.path.exists(src):
+        return fail('k64adpcm_enc.c missing')
+    with open(src, 'rb') as f:
+        tag = hashlib.sha1(f.read()).hexdigest()[:12]
+    cache = os.environ.get('K64_CACHE') or os.path.join(os.path.expanduser('~'), '.cache', 'k64sdk')
+    lib = os.path.join(cache, 'k64adpcm_enc_%s%s' % (tag, '.dll' if os.name == 'nt' else '.so'))
+    # a library built earlier is used even when no compiler is on PATH now
+    cc = os.environ.get('CC') or shutil.which('cc') or shutil.which('gcc') or shutil.which('clang')
+    if not cc and not os.path.exists(lib):
+        return fail('no C compiler on PATH and no cached library in %s' % cache)
+    try:
+        if not os.path.exists(lib):
+            os.makedirs(cache, exist_ok=True)
+            # lock file: only one process builds; the others wait and then find the library
+            lock = lib + '.lock'
+            fd, t0 = None, time.time()
+            while fd is None:
+                try:
+                    fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                except FileExistsError:
+                    try:
+                        if time.time() - os.path.getmtime(lock) > 60:      # stale lock of a killed process
+                            os.remove(lock)
+                            continue
+                    except OSError:
+                        pass
+                    if os.path.exists(lib) or time.time() - t0 > 90:
+                        break
+                    time.sleep(0.2)
+            try:
+                if not os.path.exists(lib):
+                    tmp = lib + '.%d.tmp' % os.getpid()
+                    subprocess.check_call([cc, '-O2', '-shared', '-fPIC', '-ffp-contract=off', '-o', tmp, src],
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    for att in range(10):          # Windows: the target may be loaded by another process
+                        try:
+                            os.replace(tmp, lib)
+                            break
+                        except OSError:
+                            if os.path.exists(lib) or att == 9:
+                                break              # somebody else already installed it
+                            time.sleep(0.2)
+                    if os.path.exists(tmp):
+                        try:
+                            os.remove(tmp)
+                        except OSError:
+                            pass
+            finally:
+                if fd is not None:
+                    os.close(fd)
+                    try:
+                        os.remove(lock)
+                    except OSError:
+                        pass
+        dll = ctypes.CDLL(lib)
+        k = dll.k64adpcm_encode
+        k.restype = None
+        global _decoder
+        _decoder = dll.k64vadpcm_decode
+        _decoder.restype = ctypes.c_int64
+        _decoder.argtypes = [ctypes.c_char_p, ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                             ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                             ctypes.c_void_p]
+        _kernel = k
+        global _beam
+        _beam = dll.k64adpcm_encode_beam
+        _beam.restype = None
+    except (OSError, subprocess.CalledProcessError) as e:
+        return fail('%s: %s' % (type(e).__name__, e))
+    return _kernel
+
+
+def encode_frame_beam(x16, state, book, width):
+    """encode_frame with a beam search over the nibbles (k64adpcm_encode_beam in the C kernel,
+    same result): per predictor and scale sc0-2 .. sc0+1 the `width` lowest-error partial
+    sequences are kept sample by sample."""
+    best = None
+    for pi, (p0, p1) in enumerate(book):
+        s6, s7 = state[6], state[7]
+        peak = 0
+        for h in range(2):
+            pred = decode_half(p0, p1, s6, s7, [0] * 8)
+            for j in range(8):
+                peak = max(peak, abs(x16[h * 8 + j] - pred[j]))
+            s6, s7 = x16[h * 8 + 6], x16[h * 8 + 7]
+        sc0 = 0
+        while sc0 < MAX_SCALE and (7 << sc0) < peak:
+            sc0 += 1
+        for sc in range(max(0, sc0 - 2), min(MAX_SCALE, sc0 + 1) + 1):
+            beam = [(0, [], [])]                        # (error, nibbles, decoded)
+            for i in range(16):
+                h, j = divmod(i, 8)
+                want = x16[i]
+                nxt = []
+                for e, nib, dec in beam:
+                    a6, a7 = (dec[6], dec[7]) if h else (state[6], state[7])
+                    acc = p0[j] * a6 + p1[j] * a7
+                    for k in range(j):
+                        acc += clamp16(nib[h * 8 + k] << sc) * p1[j - k - 1]
+                    n = int(round((want * 2048 - acc) / (2048.0 * (1 << sc))))
+                    last = None
+                    for t in (-1, 0, 1):
+                        c = max(-8, min(7, n + t))
+                        if c == last:
+                            continue
+                        last = c
+                        y = clamp16((acc + clamp16(c << sc) * 2048) >> 11)
+                        nxt.append((e + (y - want) ** 2, nib + [c], dec + [y]))
+                nxt.sort(key=lambda b: b[0])
+                beam = nxt[:width]
+            e, nib, dec = beam[0]
+            if best is None or e < best[0]:
+                best = (e, sc << 4 | pi, nib, dec)
+    return best
+
+
+_beam = None
+
+
+def encode_all(x, nframes, book, beam=0):
+    """Encodes nframes frames of x -> (ctl bytes, nibbles: flat list of 16 per frame,
+    states: flat list of 8 per frame, the decoder state before each frame). beam > 0: beam
+    search of that width (encode_frame_beam), better and much slower; 0: the greedy pick."""
+    k = _load_kernel()
+    if beam and k:
+        import ctypes
+        X = (ctypes.c_int32 * (nframes * 16))(*x[:nframes * 16])
+        B = (ctypes.c_int32 * (len(book) * 16))(*[v for p0, p1 in book for v in p0 + p1])
+        C = (ctypes.c_uint8 * nframes)()
+        N = (ctypes.c_int8 * (nframes * 16))()
+        S = (ctypes.c_int32 * (nframes * 8))()
+        _beam(X, nframes, B, len(book), beam, C, N, S)
+        return bytes(C), list(N), list(S)
+    if beam:
+        ctl, nibs, states = bytearray(), [], []
+        state = [0] * 8
+        for f in range(nframes):
+            states += state
+            e, c, nib, dec = encode_frame_beam(x[f * 16:f * 16 + 16], state, book, beam)
+            ctl.append(c)
+            nibs += nib
+            state = dec[8:]
+        return bytes(ctl), nibs, states
+    if k:
+        import ctypes
+        X = (ctypes.c_int32 * (nframes * 16))(*x[:nframes * 16])
+        B = (ctypes.c_int32 * (len(book) * 16))(*[v for p0, p1 in book for v in p0 + p1])
+        C = (ctypes.c_uint8 * nframes)()
+        N = (ctypes.c_int8 * (nframes * 16))()
+        S = (ctypes.c_int32 * (nframes * 8))()
+        k(X, nframes, B, len(book), C, N, S)
+        return bytes(C), list(N), list(S)
+    ctl, nibs, states = bytearray(), [], []
+    state = [0] * 8
+    for f in range(nframes):
+        states += state
+        e, c, nib, dec = encode_frame(x[f * 16:f * 16 + 16], state, book)
+        ctl.append(c)
+        nibs += nib
+        state = dec[8:]
+    return bytes(ctl), nibs, states
+
+
+def pack_frames(ctls, nibs):
+    """9-byte frames: control byte, then 16 nibbles (even sample high)."""
+    frames = bytearray()
+    for f, c in enumerate(ctls):
+        frames.append(c)
+        n = nibs[f * 16:f * 16 + 16]
+        for j in range(0, 16, 2):
+            frames.append((n[j] & 15) << 4 | (n[j + 1] & 15))
+    return frames
+
+
 def bake(src, dst, loop=None, npred=4):
     x, rate = read_wav(src)
     if not x:
@@ -180,17 +435,9 @@ def bake(src, dst, loop=None, npred=4):
         x = x + [0] * (nframes * 16 - length)
     book = design_book(x, nframes, npred)
 
-    state = [0] * 8
-    frames = bytearray()
-    loop_state = [0] * 8
-    for f in range(nframes):
-        if loop is not None and f * 16 == loop:
-            loop_state = list(state)
-        e, ctl, nib, dec = encode_frame(x[f * 16:f * 16 + 16], state, book)
-        frames.append(ctl)
-        for j in range(0, 16, 2):
-            frames.append((nib[j] & 15) << 4 | (nib[j + 1] & 15))
-        state = dec[8:]
+    ctls, nibs, states = encode_all(x, nframes, book)
+    loop_state = [0] * 8 if loop is None else states[loop // 2:loop // 2 + 8]
+    frames = pack_frames(ctls, nibs)
 
     cb = b''.join(struct.pack('>16h', *(p0 + p1)) for p0, p1 in book)
     hdr = struct.pack('>4s7I8h', b'K6A1', rate, length, NO_LOOP if loop is None else loop,

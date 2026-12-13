@@ -11,6 +11,8 @@
 
 // reset.c: Count at the reset button press.
 extern volatile u32 k64_reset_count;
+// runtime.c: the DP interrupt this ISR acknowledged (the rdp layer polls the MI bit it clears).
+extern volatile u8 k64_dp_irq;
 
 // vi.c: interlaced modes need the VI interrupt every field.
 extern bool k64_vi_interlaced;
@@ -25,14 +27,15 @@ void k64_vi_field_irq(void);
 
 k64_thread_t *k64_thread_cur;          // read by crt0.S
 u32 k64_thread_im;                     // Status IM bits every thread runs with (crt0.S)
-u64 k64_thread_kstack[256] K64_ALIGN(16);
+u64 k64_thread_kstack[256] K64_ALIGN(16);   // grows down from [256]; [0] holds a canary (P3-7)
+#define KSTACK_CANARY 0x4B36345354414B21ull // "K64STAK!"
 
 void k64_thread_syscall(void);         // crt0.S
 
 static k64_thread_t *runq;
 static k64_thread_t main_thread, idle_thread;
 static u64 idle_stack[64] K64_ALIGN(16);
-static struct { k64_mq_t *q; k64_msg_t m; } events[K64_EVENT_COUNT];
+static struct { k64_mq_t *q; k64_msg_t m; k64_event_fn_t fn; } events[K64_EVENT_COUNT];
 static bool yield_req;
 static u32 switches;
 
@@ -219,25 +222,38 @@ static void status_im(void) {
   k64_set_status((k64_status() & ~0xFF00u) | k64_thread_im);
 }
 
+// Interrupts off: unmasks e's source while it has a queue or a handler.
+static void event_mask(k64_event_t e) {
+  bool on = events[e].q || events[e].fn;
+  if (e < K64_EVENT_COUNTER) {
+    if (e == K64_EVENT_VI && on) VI_V_INTR = 2;
+    // Interlaced video keeps the VI interrupt on for the per-field origin (vi.c).
+    MI_MASK = on || (e == K64_EVENT_VI && k64_vi_interlaced) ? MI_MASK_SET(e) : MI_MASK_CLR(e);
+  } else if (e == K64_EVENT_COUNTER && !on) {
+    k64_thread_im &= ~SR_IM_TIMER;
+    status_im();
+  }
+}
+
 void k64_event_set(k64_event_t e, k64_mq_t *q, k64_msg_t m) {
   u32 ie = k64_irq_disable();
   events[e].q = q;
   events[e].m = m;
-  if (e < K64_EVENT_COUNTER) {
-    if (e == K64_EVENT_VI && q) VI_V_INTR = 2;
-    // Interlaced video keeps the VI interrupt on for the per-field origin (vi.c).
-    MI_MASK = q || (e == K64_EVENT_VI && k64_vi_interlaced) ? MI_MASK_SET(e) : MI_MASK_CLR(e);
-  } else if (e == K64_EVENT_COUNTER && !q) {
-    k64_thread_im &= ~SR_IM_TIMER;
-    status_im();
-  }
+  event_mask(e);
+  k64_irq_restore(ie);
+}
+
+void k64_event_hook(k64_event_t e, k64_event_fn_t fn) {
+  u32 ie = k64_irq_disable();
+  events[e].fn = fn;
+  event_mask(e);
   k64_irq_restore(ie);
 }
 
 void k64_counter_set(u32 count) {
   u32 ie = k64_irq_disable();
   K64_C0_WRITE(11, count);                // also clears a pending Compare interrupt
-  if (events[K64_EVENT_COUNTER].q) {
+  if (events[K64_EVENT_COUNTER].q || events[K64_EVENT_COUNTER].fn) {
     k64_thread_im |= SR_IM_TIMER;
     status_im();
   }
@@ -247,8 +263,15 @@ void k64_counter_set(u32 count) {
 // Interrupt side: delivers an event's message, dropped silently when its queue is full
 // (libultra behaviour: an event is a notification, not a counted resource).
 static void post(k64_event_t e) {
+  if (events[e].fn) events[e].fn();
   k64_mq_t *q = events[e].q;
   if (q && q->valid < q->count) mq_put(q, events[e].m, false);
+}
+
+bool k64_mq_post_irq(k64_mq_t *q, k64_msg_t m) {
+  if (q->valid >= q->count) return false;
+  mq_put(q, m, false);
+  return true;
 }
 
 // Interrupt side: acknowledges every pending, enabled source at its device (each one keeps
@@ -266,7 +289,7 @@ static void handle_irq(u32 cause) {
       post(K64_EVENT_VI);
     }
     if (pend & MI_INTR_PI) { PI_STATUS = PI_WR_CLR_INTR; post(K64_EVENT_PI); }
-    if (pend & MI_INTR_DP) { MI_MODE = MI_MODE_CLR_DP;   post(K64_EVENT_DP); }
+    if (pend & MI_INTR_DP) { k64_dp_irq = 1; MI_MODE = MI_MODE_CLR_DP; post(K64_EVENT_DP); }
   }
   if (ip & SR_IM_PRENMI) {
     k64_reset_count = k64_count() | 1;
@@ -283,7 +306,9 @@ static void handle_irq(u32 cause) {
 // Called by crt0.S with the current thread's context saved. Returns the thread to resume.
 k64_thread_t *k64_thread_dispatch(u32 cause) {
   k64_thread_t *cur = k64_thread_cur;
-  if (((cause >> 2) & 31) != 8) handle_irq(cause);  // syscall: crt0 already set EPC + 4
+  if (((cause >> 2) & 31) != 8) handle_irq(cause);
+  if (k64_thread_kstack[0] != KSTACK_CANARY)
+    k64_panic("k64_thread: kernel stack overflow (an event hook uses more than ~2 KB of stack)");  // syscall: crt0 already set EPC + 4
   if (cur->state == K64_THREAD_RUNNING) {
     if (!yield_req && !(runq && runq->pri > cur->pri)) return cur;
     make_ready(cur);
@@ -297,6 +322,7 @@ k64_thread_t *k64_thread_dispatch(u32 cause) {
 }
 
 void k64_threads_init(s32 pri) {
+  k64_thread_kstack[0] = KSTACK_CANARY;
   main_thread = (k64_thread_t){ .pri = pri, .id = 1, .state = K64_THREAD_RUNNING };
   k64_thread_cur = &main_thread;
   k64_thread_create(&idle_thread, 0, idle_fn, NULL, idle_stack + K64_ARRAY_LEN(idle_stack), -1);

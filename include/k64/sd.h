@@ -36,7 +36,11 @@ const char *k64_sd_cart_name(void);
 // paths ("STREAM.BIN", "saves/card1.mcd", "../other") resolve inside it, as do f_* calls.
 #define K64_SD_DEPTH 4
 typedef bool (*k64_sd_match_t)(const char *path, void *ctx);
+// Finds the folder as described above; false when the card is not ready, nothing matches or
+// `dir` (dirlen bytes) is too small. A leading '/' of `hint` is ignored.
 bool k64_sd_find(const char *hint, const char *name, k64_sd_match_t ok, void *ctx, char *dir, u32 dirlen);
+// Makes `dir` (relative to the card root, "" = root) the current folder; false when the card is
+// not ready or the folder does not exist.
 bool k64_sd_chdir(const char *dir);
 
 // Raw 512-byte sectors, any alignment.
@@ -57,4 +61,20 @@ K64_INLINE u32 k64_sd_size(const k64_sdfile_t *f) { return (u32)f_size(&f->fil);
 // len bytes at off (clamped to the file), returns the bytes read. Any alignment; whole
 // sectors into an 8-byte aligned dst go straight from the cart by PI DMA.
 u32  k64_sd_pread(k64_sdfile_t *f, void *dst, u32 off, u32 len);
+// Starts reading len bytes at off into dst and returns once the card has delivered them to
+// cart SDRAM, leaving the PI DMA to RDRAM running: the CPU goes on while it lands, and dst is
+// valid after k64_pi_wait() (any later PI or SD access waits for it first). off and len whole
+// card sectors (512), len at most 32 KiB, dst 8-byte aligned and not touched until then.
+// false (nothing started) when the file has no fast-seek map, the range leaves one fragment
+// or starts past the end, or the card read fails: read it with k64_sd_pread instead.
+bool k64_sd_pread_async(k64_sdfile_t *f, void *dst, u32 off, u32 len);
 void k64_sd_close(k64_sdfile_t *f);
+
+// Copies the whole file into cart SDRAM, card -> SDRAM by the cart's own DMA in large
+// multi-sector reads (no RDRAM, no FatFs per read), into the free SDRAM between the end of
+// the ROM image and the scratch area, 64 KiB aligned. Returns its PI address (read it like
+// ROM data: k64_pi_read, the PI queue, a megatex / pack / romfs blob), or 0 when the file does
+// not fit, has no fast-seek map (too fragmented) or a read fails. One copy at a time: a second
+// call lands at the same place. Meant for load time; the cost is about the card's sequential
+// read speed.
+u32  k64_sd_load_cart(k64_sdfile_t *f);

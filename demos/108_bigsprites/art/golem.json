@@ -1,0 +1,29 @@
+{
+ "frames": [
+  "golem/walk0.png",
+  "golem/walk1.png",
+  "golem/walk2.png",
+  "golem/walk3.png",
+  "golem/walk4.png",
+  "golem/walk5.png",
+  "golem/walk6.png",
+  "golem/walk7.png"
+ ],
+ "colors": 255,
+ "trim": true,
+ "pitch": "auto",
+ "mirror": "h",
+ "swaps": [
+  {
+   "name": "lava",
+   "hue": 165,
+   "sat": 2.2,
+   "val": 1.05,
+   "only_hue": [
+    200,
+    290
+   ],
+   "min_sat": 0.05
+  }
+ ]
+}

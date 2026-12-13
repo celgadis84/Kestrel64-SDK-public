@@ -15,10 +15,7 @@ void k64_pi_read_async(void *dst, u32 rom_addr, u32 len) {
 
 void k64_pi_read(void *dst, u32 rom_addr, u32 len) {
   // Invalidate first: a dirty line written back during the DMA would clobber fresh data.
-  // Partial lines at the edges are written back (they may hold unrelated live data).
-  u32 a = (u32)dst, e = a + len;
-  if (a & 15) K64_CACHE_OP(K64_D_HIT_WB_INV, a & ~15u);
-  if (e & 15) K64_CACHE_OP(K64_D_HIT_WB_INV, e & ~15u);
+  // Partial lines at the edges are written back (k64_dcache_invalidate does: they may hold live data).
   k64_dcache_invalidate(dst, len);
   k64_pi_read_async(dst, rom_addr, len);
   k64_pi_wait();

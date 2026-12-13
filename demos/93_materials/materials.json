@@ -1,0 +1,23 @@
+{
+  "textures": ["checker", "mipchk", "leaf", "dots", "height", "env", "band", "pal", "glow", "waves"],
+  "materials": [
+    { "name": "plain",      "technique": "plain",  "texture": "checker", "wrap": true },
+    { "name": "plain_mip",  "technique": "plain",  "texture": "mipchk",  "wrap": true, "mips": 2 },
+    { "name": "fog",        "technique": "plain",  "texture": "checker", "wrap": true, "fog": [150, 170, 200] },
+    { "name": "unlit",      "technique": "plain",  "texture": "checker", "wrap": true, "unlit": true },
+    { "name": "palette",    "technique": "plain",  "texture": "pal",     "wrap": true, "tlut": "rgba" },
+    { "name": "vcolor",     "technique": "plain" },
+    { "name": "cutout",     "technique": "cutout", "texture": "leaf",    "wrap": true, "two_sided": true },
+    { "name": "xlu",        "technique": "xlu",    "texture": "glow" },
+    { "name": "add",        "technique": "add",    "texture": "glow" },
+    { "name": "water",      "technique": "scroll", "texture": "waves",   "wrap": true, "scroll": [8, 3] },
+    { "name": "decal_base", "technique": "plain",  "texture": "checker", "wrap": true },
+    { "name": "decal",      "technique": "decal",  "texture": "dots",    "wrap": true },
+    { "name": "tint",       "technique": "tint",   "texture": "checker", "wrap": true, "prim": [255, 160, 40, 255] },
+    { "name": "emboss",     "technique": "emboss", "texture": "height",  "albedo": [200, 150, 120, 255], "gain": 90 },
+    { "name": "metal_base", "technique": "plain",  "pass2": "shine" },
+    { "name": "shine",      "technique": "shine",  "texture": "env",     "prim": "0xB0B0A0FF" },
+    { "name": "toon",       "technique": "toon",   "texture": "band" },
+    { "name": "ink",        "technique": "ink" }
+  ]
+}

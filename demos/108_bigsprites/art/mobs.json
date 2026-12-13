@@ -1,0 +1,26 @@
+{
+ "frames": [
+  "mobs/slime0.png",
+  "mobs/slime1.png",
+  "mobs/slime2.png",
+  "mobs/slime3.png",
+  "mobs/slime4.png",
+  "mobs/slime5.png",
+  "mobs/bug0.png",
+  "mobs/bug1.png",
+  "mobs/bug2.png",
+  "mobs/bug3.png",
+  "mobs/coin0.png",
+  "mobs/coin1.png",
+  "mobs/coin2.png",
+  "mobs/coin3.png",
+  "mobs/coin4.png",
+  "mobs/coin5.png",
+  "mobs/coin6.png",
+  "mobs/coin7.png"
+ ],
+ "colors": 255,
+ "trim": true,
+ "pitch": "auto",
+ "mirror": "h"
+}

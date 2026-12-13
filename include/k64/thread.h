@@ -78,5 +78,16 @@ void k64_event_set(k64_event_t e, k64_mq_t *q, k64_msg_t m);
 // Arms K64_EVENT_COUNTER for when Count reaches `count` (one shot per call).
 void k64_counter_set(u32 count);
 
+// Interrupt-side handler of an event: runs in the kernel's interrupt handler (interrupts
+// off, kernel stack), after the source was acknowledged and before the event's message is
+// posted. Lets a driver chain hardware work without a thread switch (start the next DMA,
+// latch the next VI origin). It may only use k64_mq_post_irq, k64_counter_set and register
+// I/O. fn = NULL removes it; the source stays unmasked while a handler or a queue is set.
+typedef void (*k64_event_fn_t)(void);
+void k64_event_hook(k64_event_t e, k64_event_fn_t fn);
+// Interrupt side (inside a k64_event_fn_t): puts `m` in `q` without blocking and readies its
+// first receiver; the switch happens when the handler returns. False if `q` is full.
+bool k64_mq_post_irq(k64_mq_t *q, k64_msg_t m);
+
 // Statistics: switches so far (each save/restore round through the kernel).
 u32 k64_thread_switches(void);

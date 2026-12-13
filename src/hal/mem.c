@@ -12,18 +12,49 @@ static u32 fb_lo, fb_hi;        // bank 1
 static u32 tex_lo, tex_hi;      // bank 2
 static u32 b3_lo, b3_hi;        // bank 3: Z grows up from b3_lo, heap grows down from b3_hi
 static u32 xp_lo, xp_hi;        // expansion pak banks 4..7 (heap, first choice)
+static u32 xp_big;              // xp_* starts at 16 MiB (large image): only big heap requests
 static u32 b0_lo, b0_hi;        // leftover of bank 0 between bss and stack (heap, last choice)
 
 static const char *zone_name[K64_ZONE_COUNT] = { "fb", "z", "tex", "heap" };
 
+u32 k64_mem_generation;
+
 void k64_mem_init(void) {
-  rdram_size = K64_BOOT_MEMSIZE == 0x800000 ? 0x800000 : 0x400000;
+  k64_mem_generation++;
+  // 4 or 8 MB on a console; more (12/16/32) only on a devkit-sized machine (emulator
+  // KESTREL_RDRAM=devkit): work without fighting for room, fit the real 8 MB at the end.
+  rdram_size = K64_BOOT_MEMSIZE;
+  if (rdram_size < 0x800000 || rdram_size > 0x2000000 || (rdram_size & 0x3FFFFF)) rdram_size = 0x400000;
+  // The IPL3 stops counting at 8 MB: past it, probe 2 MB steps the way it does (uncached
+  // write + read back). A console has nothing there, the probe reads back 0 and stays at 8.
+  if (rdram_size == 0x800000) {
+    while (rdram_size < 0x2000000) {
+      volatile u32 *w = (volatile u32 *)(0xA0000000u + rdram_size);
+      w[0] = 0; w[0] = 0x12345678u;
+      if (w[0] != 0x12345678u) break;
+      rdram_size += 2*MB;
+    }
+    K64_BOOT_MEMSIZE = rdram_size;    // what the rest of the program reads (osMemSize)
+  }
   fb_lo = B + 1*MB;  fb_hi = B + 2*MB;
   tex_lo = B + 2*MB; tex_hi = B + 3*MB;
   b3_lo = B + 3*MB;  b3_hi = B + 4*MB;
-  xp_lo = xp_hi = 0;
-  if (rdram_size == 0x800000) { xp_lo = B + 4*MB; xp_hi = B + 8*MB; }
+  xp_lo = xp_hi = 0; xp_big = 0;
+  if (rdram_size >= 0x800000) { xp_lo = B + 4*MB; xp_hi = B + rdram_size; }
   b0_lo = (u32)__heap0_start; b0_hi = (u32)__stack_bottom;
+  // Large image (code + data + bss past bank 0, own linker script with the stack after .bss):
+  // the colour buffers take the top 2 MiB, everything between the image and them is one
+  // region shared like bank 3 (Z and textures from the bottom, heap from the top).
+  if (b0_lo > B + 1*MB) {
+    // Past 16 MiB (devkit sizes) the RCP-visible buffers stay in the first 16 MiB: many RSP/RDP
+    // command words carry 24-bit addresses. The rest becomes the heap's big-request region.
+    u32 top = B + (rdram_size > 16*MB ? 16*MB : rdram_size);
+    fb_lo = top - 2*MB; fb_hi = top;
+    tex_lo = tex_hi = xp_lo = xp_hi = b0_lo = b0_hi = 0;
+    if (rdram_size > 16*MB) { xp_lo = B + 16*MB; xp_hi = B + rdram_size; xp_big = 1; }
+    b3_lo = ((u32)__heap0_start + 63) & ~63u; b3_hi = fb_lo;
+    if (b3_lo >= b3_hi) k64_panic("k64_mem_init: image too big (%08x)", (unsigned)b3_lo);
+  }
 }
 
 u32 k64_mem_total(void) { return rdram_size; }
@@ -50,11 +81,18 @@ void *k64_mem_alloc(k64_zone_t zone, u32 size, u32 align) {
     case K64_ZONE_FB:  p = up(&fb_lo, fb_hi, size, align);
                        if (!p) p = up(&tex_lo, tex_hi, size, align); break;   // 640x480 spill
     case K64_ZONE_TEX: p = up(&tex_lo, tex_hi, size, align);
-                       if (!p && xp_hi) p = up(&xp_lo, xp_hi, size, align); break;
+                       if (!p && xp_hi && !xp_big) p = up(&xp_lo, xp_hi, size, align);
+                       if (!p && !tex_hi) p = up(&b3_lo, b3_hi, size, align);   // large image
+                       // texture bank used up (a game that gave it to the heap on a 4 MB console): any RDRAM does for texture data, so
+                       // fall back to the top of bank 3, then to the leftover of bank 0 (heap side), before giving up
+                       if (!p) p = down(b3_lo, &b3_hi, size, align);
+                       if (!p) p = up(&b0_lo, b0_hi, size, align);
+                       break;
     case K64_ZONE_Z:   p = up(&b3_lo, b3_hi, size, align); break;
     case K64_ZONE_HEAP:
-      if (xp_hi) p = up(&xp_lo, xp_hi, size, align);
+      if (xp_hi && (!xp_big || size >= 512*1024)) p = up(&xp_lo, xp_hi, size, align);
       if (!p) p = down(b3_lo, &b3_hi, size, align);
+      if (!p && xp_hi) p = up(&xp_lo, xp_hi, size, align);
       if (!p) p = up(&b0_lo, b0_hi, size, align);
       break;
     default: break;
@@ -96,6 +134,7 @@ void k64_mem_dump(void) {
 
 void k64_arena_init(k64_arena_t *a, void *mem, u32 size) {
   a->base = a->cur = (u8*)mem; a->end = (u8*)mem + size;
+  a->peak = a->fails = 0;
 }
 
 // ---- MI repeat fill -----------------------------------------------------------------------

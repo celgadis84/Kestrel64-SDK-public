@@ -18,6 +18,42 @@ u64 k64_time(void) {
   return t;
 }
 
+// ---- game clock (see timer.h) ----
+static u64 g_step;          // 0 = real time
+static u64 g_now;           // fixed mode: current game time
+static u32 g_reads;         // reads since the last frame / advance
+
+void k64_gtime_fixed(u64 step) {
+  g_step = step;
+  g_now = K64_TICKS_MS(1000);
+  g_reads = 0;
+}
+
+bool k64_gtime_is_fixed(void) { return g_step != 0; }
+
+u64 k64_gtime(void) {
+  if (!g_step) return k64_time();
+  if (++g_reads >= 20000) g_reads = 0, g_now += K64_TICKS_MS(1);
+  return g_now;
+}
+
+void k64_gtime_wait(u64 end) {
+  if (!g_step || g_now >= end) return;
+  u64 d = end - g_now;
+  g_now += d < K64_TICKS_MS(1) ? d : K64_TICKS_MS(1);
+  g_reads = 0;
+}
+
+void k64_gtime_frame(void) {
+  if (!g_step) return;
+  g_now += g_step;
+  g_reads = 0;
+}
+
+static bool g_manual;
+void k64_gtime_manual(bool manual) { g_manual = manual; }
+bool k64_gtime_is_manual(void) { return g_manual; }
+
 // Armed timers sorted by deadline; the head fires first.
 static k64_timer_t *pending;
 

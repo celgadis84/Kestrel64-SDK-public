@@ -59,10 +59,12 @@ void k64_video_reconstruct_cpu(k64_video_t *v, const u16 *w, u32 row) {
     u32 head = *w++, mode = head & 3, cbp = head >> 2;
     // Prediction source in the previous frame: the same place, or displaced.
     const u8 *py = v->ry + row * 16 * yw + mx * 16;
-    u32 co = row * 8 * cw + mx * 8;
+    u32 co = row * 8 * cw + mx * 8, yfr = 0, cfr = 0;
     if (mode == K64V_MOTION) {
-      py = v->ry + ((u32)w[0] << 16 | w[1]);
-      co = (u32)w[2] << 16 | w[3];
+      // offsets with the half-pel fractions (x << 1 | y) in bits 31..30
+      yfr = w[0] >> 14; cfr = w[2] >> 14;
+      py = v->ry + ((u32)(w[0] & 0x3FFF) << 16 | w[1]);
+      co = (u32)(w[2] & 0x3FFF) << 16 | w[3];
       w += 4;
     }
     // blocks: 0..3 the luma quadrants, 4 = U, 5 = V
@@ -85,13 +87,30 @@ void k64_video_reconstruct_cpu(k64_video_t *v, const u16 *w, u32 row) {
           continue;
         }
       } else {
-        // inter: the prediction is copied first, the residual is added below
-        for (int r = 0; r < 8; r++) __builtin_memcpy(dst + r * stride, src + r * stride, 8);
+        // inter: the prediction is copied (or interpolated) first, the residual added below
+        u32 fr = k < 4 ? yfr : cfr;
+        if (!fr) {
+          for (int r = 0; r < 8; r++) __builtin_memcpy(dst + r * stride, src + r * stride, 8);
+        } else {
+          // half-pel: rounded mean of the pixel and its right / lower neighbour, or of the 2x2
+          u32 bx = fr >> 1, by = (fr & 1) * stride;
+          for (int r = 0; r < 8; r++)
+            for (int c = 0; c < 8; c++) {
+              const u8 *s = src + r * stride + c;
+              dst[r * stride + c] = fr == 3 ? (u8)((s[0] + s[1] + s[stride] + s[stride + 1] + 2) >> 2)
+                                            : (u8)((s[0] + s[bx + by] + 1) >> 1);
+            }
+        }
         if (mode == K64V_SKIP || !(cbp & (0x20u >> k))) continue;
       }
-      // coefficients: a count, then {natural index, value} pairs
+      // coefficients: a count, then {byte offset of the natural index, level} pairs, each
+      // dequantised as kvid's vmudh does: sat16(level * step)
       s16 x[64] = { 0 }, d[64];
-      for (u32 n = *w++; n; n--, w += 2) x[w[0]] = (s16)w[1];
+      for (u32 n = *w++; n; n--, w += 2) {
+        u32 i = w[0] >> 1;
+        s32 c = (s16)w[1] * (s32)v->step[i];
+        x[i] = (s16)(c > 32767 ? 32767 : c < -32768 ? -32768 : c);
+      }
       idct(x, d);
       for (int r = 0; r < 8; r++)
         for (int c = 0; c < 8; c++) {

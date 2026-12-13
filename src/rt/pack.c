@@ -156,17 +156,20 @@ static void lz4(src_t *s, u8 *out, u8 *out_lim) {
   }
 }
 
+u32 k64_lz4_decode(void *dst, u32 raw_size, const void *src, u32 packed_size) {
+  src_t s = {0};
+  s.in = src;
+  // Whole stream already in RAM: no DMA, no limits.
+  s.end = s.lim = s.avail = s.in + packed_size;
+  // 24 bytes of slack at the end for the fast paths' overcopy.
+  lz4(&s, dst, (u8 *)dst + raw_size - 24);
+  return raw_size;
+}
+
 u32 k64_unpack(void *dst, const void *src) {
   const k64_pack_hdr_t *h = src;
   K64_ASSERT(h->fourcc == K64_PACK_FOURCC);
-  src_t s = {0};
-  s.in = s.lim = s.avail = (const u8 *)(h + 1);
-  s.end = s.in + h->packed_size;
-  // Whole stream already in RAM: no DMA, no limits.
-  s.lim = s.avail = s.end;
-  // 24 bytes of slack at the end for the fast paths' overcopy.
-  lz4(&s, dst, (u8 *)dst + h->raw_size - 24);
-  return h->raw_size;
+  return k64_lz4_decode(dst, h->raw_size, h + 1, h->packed_size);
 }
 
 k64_pack_hdr_t k64_pack_info(u32 rom_addr) {
@@ -183,8 +186,7 @@ static u32 unpack_rom(void *dst, u32 rom_addr, const k64_pack_hdr_t *h) {
   u32 padded = (h->packed_size + 7) & ~7u;
   u8 *d = (u8 *)dst + h->buf_size - padded;
   // The stream area must hold no dirty line a DMA could race with; the first line may
-  // start below it (output area): write it back, the rest is overwritten anyway.
-  if ((u32)d & 15) K64_CACHE_OP(K64_D_HIT_WB_INV, (u32)d & ~15u);
+  // start below it (output area): the invalidate writes back its partial edge lines.
   k64_dcache_invalidate(d, padded);
   src_t s = {
     .in = d, .avail = d, .end = d + h->packed_size,

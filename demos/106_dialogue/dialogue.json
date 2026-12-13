@@ -1,0 +1,22 @@
+{
+  "start": "intro",
+  "nodes": [
+    { "id": "intro", "speaker": "Mara", "portrait": "mara",
+      "text": ["Welcome, traveler! This is the \u0002Kestrel\u0001 inn, and the \u0003best soup\u0001 in the whole valley is served here.",
+               "Rest as long as you like.\nThe fire is warm and the beds are soft."],
+      "next": "ask" },
+    { "id": "ask", "speaker": "Tom", "portrait": "tom",
+      "text": "Before you sleep: would you help me find my lost \u0002lantern\u0001? I last saw it near the old bridge.",
+      "choices": [ { "text": "Yes, of course.", "next": "yes_node", "flag": "helped" },
+                   { "text": "Not today.", "next": "no_node" },
+                   { "text": "What is it worth?", "next": "ask" } ] },
+    { "id": "yes_node", "speaker": "Mara", "portrait": "mara",
+      "text": "Wonderful! Meet us at the bridge at dawn.", "next": "end_yes", "flag": "quest" },
+    { "id": "no_node", "speaker": "Tom", "portrait": "tom",
+      "text": "A pity. Come back if you change your mind.", "next": "end_no" },
+    { "id": "end_yes", "speaker": "Tom", "portrait": "tom",
+      "text": "Thank you, friend. Safe travels." },
+    { "id": "end_no", "speaker": "Mara", "portrait": "mara",
+      "text": "Good night, then." }
+  ]
+}

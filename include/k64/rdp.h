@@ -80,6 +80,15 @@ enum { K64_BL_B_1MA = 0, K64_BL_B_MEM = 1, K64_BL_B_ONE = 2, K64_BL_B_ZERO = 3 }
 #define K64_OM_2C_FOG_SHADE (K64_OM_BASE | K64_OM_CYCLE_2 | \
                              K64_OM_BLEND(K64_BL_FOG, K64_BL_A_SHADE, K64_BL_IN, K64_BL_B_1MA, \
                                           K64_BL_IN, K64_BL_A_IN, K64_BL_IN, K64_BL_B_1MA))
+// 1-cycle fog by shade alpha: the one blender pass mixes FOG_COLOR in, fog * a + pixel * (1 - a)
+// (same equation in both cycle fields), opaque, no framebuffer read. Twice the fill rate of
+// K64_OM_2C_FOG_SHADE: use it unless the combiner needs both cycles (trilinear mip, bump).
+// FORCE_BLEND: without it the last blender cycle only blends partly covered (edge) pixels and
+// outputs its first input, FOG_COLOR, on the others. Pair it with K64_CC_FOG_* (their alpha
+// leaves the shade out, which holds the fog factor).
+#define K64_OM_1C_FOG_SHADE (K64_OM_BASE | K64_OM_CYCLE_1 | K64_OM_FORCE_BLEND | \
+                             K64_OM_BLEND(K64_BL_FOG, K64_BL_A_SHADE, K64_BL_IN, K64_BL_B_1MA, \
+                                          K64_BL_FOG, K64_BL_A_SHADE, K64_BL_IN, K64_BL_B_1MA))
 
 // ---- color combiner ----------------------------------------------------------------
 // RGB  A: 0 comb,1 tex0,2 tex1,3 prim,4 shade,5 env,6 one,7 noise,8 zero
@@ -113,6 +122,9 @@ enum { CA_COMB = 0, CA_TEX0 = 1, CA_TEX1 = 2, CA_PRIM = 3, CA_SHADE = 4, CA_ENV 
 #define K64_CC_TEX          K64_CC_1CYC(CC_ZERO,CC_ZERO,CC_C_ZERO,CC_TEX0,  CA_ZERO,CA_ZERO,CA_ZERO,CA_TEX0)
 #define K64_CC_TEX_SHADE    K64_CC_1CYC(CC_TEX0,CC_ZERO,CC_SHADE,CC_D_ZERO, CA_TEX0,CA_ZERO,CA_SHADE,CA_ZERO)
 #define K64_CC_TEX_PRIM     K64_CC_1CYC(CC_TEX0,CC_ZERO,CC_PRIM,CC_D_ZERO,  CA_TEX0,CA_ZERO,CA_PRIM,CA_ZERO)
+// 1-cycle for K64_OM_1C_FOG_SHADE: colour as K64_CC_SHADE / K64_CC_TEX_SHADE, alpha one / texel.
+#define K64_CC_FOG_SHADE     K64_CC_1CYC(CC_ZERO,CC_ZERO,CC_C_ZERO,CC_SHADE, CA_ZERO,CA_ZERO,CA_ZERO,CA_ONE)
+#define K64_CC_FOG_TEX_SHADE K64_CC_1CYC(CC_TEX0,CC_ZERO,CC_SHADE,CC_D_ZERO, CA_ZERO,CA_ZERO,CA_ZERO,CA_TEX0)
 // 2-cycle: cycle 0 = the equation, cycle 1 = COMB. Alpha leaves the shade out (with fog it
 // holds the fog factor): texel alpha, or one.
 #define K64_CC_2C_SHADE     K64_CC(CC_ZERO,CC_ZERO,CC_C_ZERO,CC_SHADE, CA_ZERO,CA_ZERO,CA_ZERO,CA_ONE, \
@@ -135,25 +147,33 @@ K64_INLINE u64 k64_rdpc_sync_load(void)  { return K64_RDP_OP(0x26); }
 // width in pixels (texels for TEX_IMAGE); color / Z images need 64-byte alignment for best
 // bursts (8 minimum).
 K64_INLINE u64 k64_rdpc_color_image(u32 fmt, u32 siz, u32 width, u32 phys) {
-  return K64_RDP_OP(0x3F) | ((u64)fmt << 53) | ((u64)siz << 51) | ((u64)(width - 1) << 32) | (phys & 0x3FFFFFF);
+  return K64_RDP_OP(0x3F) | ((u64)fmt << 53) | ((u64)siz << 51) | ((u64)((width - 1) & 0x3FF) << 32) | (phys & 0x3FFFFFF);
 }
+// SET_Z_IMAGE: depth buffer address (physical).
 K64_INLINE u64 k64_rdpc_z_image(u32 phys)  { return K64_RDP_OP(0x3E) | (phys & 0x3FFFFFF); }
+// SET_TEXTURE_IMAGE: source of the next LOAD_*; fmt K64_FMT_*, siz K64_SIZ_*, width in texels.
 K64_INLINE u64 k64_rdpc_tex_image(u32 fmt, u32 siz, u32 width, u32 phys) {
-  return K64_RDP_OP(0x3D) | ((u64)fmt << 53) | ((u64)siz << 51) | ((u64)(width - 1) << 32) | (phys & 0x3FFFFFF);
+  return K64_RDP_OP(0x3D) | ((u64)fmt << 53) | ((u64)siz << 51) | ((u64)((width - 1) & 0x3FF) << 32) | (phys & 0x3FFFFFF);
 }
 // Coordinates in 10.2 fixed point (pixels * 4).
 K64_INLINE u64 k64_rdpc_scissor(u32 x0, u32 y0, u32 x1, u32 y1) {
   return K64_RDP_OP(0x2D) | ((u64)K64_FX2(x0) << 44) | ((u64)K64_FX2(y0) << 32) | (K64_FX2(x1) << 12) | K64_FX2(y1);
 }
+// SET_OTHER_MODES: om is a K64_OM_* mask (the low 56 bits are kept).
 K64_INLINE u64 k64_rdpc_other_modes(u64 om) { return K64_RDP_OP(0x2F) | (om & 0x00FFFFFFFFFFFFFFull); }
+// SET_COMBINE: cc from K64_CC / K64_CC_* (the low 56 bits are kept).
 K64_INLINE u64 k64_rdpc_combine(u64 cc)     { return K64_RDP_OP(0x3C) | (cc & 0x00FFFFFFFFFFFFFFull); }
+// SET_FILL_COLOR: raw 32-bit pattern (two RGBA5551 pixels at 16 bpp).
 K64_INLINE u64 k64_rdpc_fill_color(u32 c)   { return K64_RDP_OP(0x37) | c; }
+// SET_FOG_COLOR: RGBA8888.
 K64_INLINE u64 k64_rdpc_fog_color(u32 c)    { return K64_RDP_OP(0x38) | c; }
+// SET_BLEND_COLOR: RGBA8888 (blender input; also the alpha-compare threshold in its alpha).
 K64_INLINE u64 k64_rdpc_blend_color(u32 c)  { return K64_RDP_OP(0x39) | c; }
 // minlvl / lodfrac: the LOD clamp and the PRIM_LOD_FRAC combiner input.
 K64_INLINE u64 k64_rdpc_prim_color(u32 c, u8 minlvl, u8 lodfrac) {
   return K64_RDP_OP(0x3A) | ((u64)(minlvl & 31) << 40) | ((u64)lodfrac << 32) | c;
 }
+// SET_ENV_COLOR: RGBA8888 (combiner input ENV).
 K64_INLINE u64 k64_rdpc_env_color(u32 c)    { return K64_RDP_OP(0x3B) | c; }
 // SET_CONVERT: YUV -> RGB factors k0..k3 of the texture filter, k4/k5 for the combiner
 // (9-bit signed each).
@@ -172,12 +192,13 @@ K64_INLINE u64 k64_rdpc_fill_rect(u32 x0, u32 y0, u32 x1, u32 y1) {
 K64_INLINE u64 k64_rdpc_set_tile(u32 fmt, u32 siz, u32 line, u32 tmem, u32 tile, u32 pal,
                                  u32 ct, u32 mt, u32 maskt, u32 shiftt, u32 cs, u32 ms, u32 masks, u32 shifts) {
   return K64_RDP_OP(0x35) | ((u64)fmt << 53) | ((u64)siz << 51) | ((u64)(line & 0x1FF) << 41)
-         | ((u64)(tmem & 0x1FF) << 32) | ((u64)tile << 24) | ((u64)pal << 20) | ((u64)ct << 19) | ((u64)mt << 18)
-         | ((u64)maskt << 14) | ((u64)shiftt << 10) | ((u64)cs << 9) | ((u64)ms << 8) | ((u64)masks << 4) | shifts;
+         | ((u64)(tmem & 0x1FF) << 32) | ((u64)(tile & 7) << 24) | ((u64)(pal & 15) << 20) | ((u64)(ct & 1) << 19)
+         | ((u64)(mt & 1) << 18) | ((u64)(maskt & 15) << 14) | ((u64)(shiftt & 15) << 10) | ((u64)(cs & 1) << 9)
+         | ((u64)(ms & 1) << 8) | ((u64)(masks & 15) << 4) | (shifts & 15);
 }
 // LOAD_TILE / SET_TILE_SIZE / LOAD_TLUT share this layout: s, t in 10.2 texels.
 K64_INLINE u64 k64_rdpc_tile_cmd(u32 op, u32 tile, u32 s0, u32 t0, u32 s1, u32 t1) {
-  return K64_RDP_OP(op) | ((u64)K64_FX2(s0) << 44) | ((u64)K64_FX2(t0) << 32) | ((u64)tile << 24) | (K64_FX2(s1) << 12)
+  return K64_RDP_OP(op) | ((u64)K64_FX2(s0) << 44) | ((u64)K64_FX2(t0) << 32) | ((u64)(tile & 7) << 24) | (K64_FX2(s1) << 12)
          | K64_FX2(t1);
 }
 #define k64_rdpc_load_tile(tile, s0, t0, s1, t1)  k64_rdpc_tile_cmd(0x34, tile, s0, t0, s1, t1)
@@ -186,7 +207,8 @@ K64_INLINE u64 k64_rdpc_tile_cmd(u32 op, u32 tile, u32 s0, u32 t0, u32 s1, u32 t
 // texels (<= 2048) in one go; dxt = 2048 / (line width in 64-bit words), rounded up, so t
 // advances once per line (0: the caller swaps lines itself).
 K64_INLINE u64 k64_rdpc_load_block(u32 tile, u32 s0, u32 t0, u32 texels, u32 dxt) {
-  return K64_RDP_OP(0x33) | ((u64)s0 << 44) | ((u64)t0 << 32) | ((u64)tile << 24) | ((u64)(texels - 1) << 12)
+  return K64_RDP_OP(0x33) | ((u64)K64_FX2(s0) << 44) | ((u64)K64_FX2(t0) << 32) | ((u64)(tile & 7) << 24)
+         | ((u64)((texels - 1) & 0xFFF) << 12)
          | (dxt & 0xFFF);
 }
 // Texture rectangle: coords 10.2; s,t s10.5; dsdx,dtdy s5.10. Two words.
@@ -194,6 +216,7 @@ K64_INLINE u64 k64_rdpc_tex_rect0(u32 tile, u32 x0, u32 y0, u32 x1, u32 y1) {
   return K64_RDP_OP(0x24) | ((u64)K64_FX2(x1) << 44) | ((u64)K64_FX2(y1) << 32) | ((u64)tile << 24)
          | (K64_FX2(x0) << 12) | K64_FX2(y0);
 }
+// Second word of a texture rectangle (after k64_rdpc_tex_rect0): start s, t and steps per pixel.
 K64_INLINE u64 k64_rdpc_tex_rect1(s16 s, s16 t, s16 dsdx, s16 dtdy) {
   return ((u64)(u16)s << 48) | ((u64)(u16)t << 32) | ((u32)(u16)dsdx << 16) | (u16)dtdy;
 }
@@ -213,17 +236,53 @@ extern k64_rdp_stream_t k64_rdp;
 void k64_rdp_init(void);
 // Same, with the ring in caller memory (K64_RDP_RING_BYTES, 8-byte aligned; 64 is best).
 #define K64_RDP_RING_BYTES 65536
+// k64_rdp_init with the ring at `mem` (asserts the 8-byte alignment).
 void k64_rdp_init_at(void *mem);
 // Stream state in physical addresses, for a producer outside the CPU (the kgfx microcode
-// writes triangles straight into the ring). Layout shared with kgfx.S (RING).
-typedef struct { u32 block[4]; u32 idx, cur, end, started; } k64_rdp_ring_t;
+// writes triangles straight into the ring). Layout up to `started` shared with kgfx.S (RING);
+// `syncf` travels on its own (RING_SYNCF): the DPC_STATUS bits the next DPC_START / END must wait
+// out, CMD_BUSY while a SYNC_FULL queued without waiting may still run (the RDP hangs when a
+// transfer is queued or extended during one).
+typedef struct { u32 block[4]; u32 idx, cur, end, started, syncf; } k64_rdp_ring_t;
 void k64_rdp_ring_export(k64_rdp_ring_t *r); // flushes, then describes the stream
 void k64_rdp_ring_import(const k64_rdp_ring_t *r);  // continues after the other producer
+// export / import through the DMEM of a microcode: the ring at `ring` (up to `started`) and `syncf` at its own address.
+void k64_rdp_ring_to_dmem(u32 ring, u32 syncf);     // k64_rdp_ring_export, then writes it to DMEM
+void k64_rdp_ring_from_dmem(u32 ring, u32 syncf);   // reads it back from DMEM, then k64_rdp_ring_import
+// Room for another producer that writes RDRAM behind the D-cache (an RSP task by DMA, a PI
+// DMA of prebuilt commands): k64_rdp_ext_begin(n) flushes what the CPU wrote, makes sure n
+// words fit in the current block (n <= 2048) and returns the physical address where they
+// start (8-byte aligned, so any RSP DMA can land there). The producer writes at most n words
+// there; nothing else may write the stream until k64_rdp_ext_end(used), which drops any stale
+// D$ lines over the range, moves the cursor past the `used` words and hands them to the RDP.
+// Words past `used` are never read (no NOP padding needed). The producer's commands change RDP
+// state the CPU tracks: follow with k64_rdp_forget() unless they leave it as it was.
+u32  k64_rdp_ext_begin(u32 n);
+void k64_rdp_ext_end(u32 used);
+// Runs a prebuilt command list in place (no copy into the ring): flushes the stream, queues
+// one DPC transfer of `words` words at `cmds` (8-byte aligned, already written back from D$)
+// and goes on in the next ring block. The list is read after everything written before and
+// before anything written after; it must stay unchanged until the RDP is past it
+// (k64_rdp_reading(cmds, words) false). Follow with k64_rdp_forget() unless the list leaves
+// the tracked state as it was.
+void k64_rdp_exec(const void *cmds, u32 words);
+// True while the RDP may still read [cmds, cmds + words): a queued transfer not yet taken, or
+// the DMA address inside the range.
+bool k64_rdp_reading(const void *cmds, u32 words);
+// Tracked state back to "unknown" (every setter emits, the next one syncs first): after any
+// command the state helpers did not see (an external producer, raw k64_rdpc_* words). The
+// attached colour / Z images are kept: a producer that changes them must set them back.
+void k64_rdp_forget(void);
 void k64_rdp_overflow(void);                 // current block full: flush + move to next
 void k64_rdp_more(u32 n);                    // make room for n words past the cursor
 void k64_rdp_flush(void);                    // make everything written so far visible to RDP
 bool k64_rdp_busy(void);                     // the RDP has work queued or in its pipeline
 void k64_rdp_wait_idle(void);                // emits SYNC_FULL, flushes and waits for DP intr
+// Ends a frame without waiting: SYNC_FULL + flush, the CPU goes on while the RDP drains it.
+// k64_rdp_wait_idle() later waits for that SYNC_FULL (only one more if words were queued since).
+void k64_rdp_finish(void);
+// The work before the last k64_rdp_finish is done (true when nothing is outstanding).
+bool k64_rdp_finished(void);
 u32  k64_rdp_clock(void);                    // DPC_CLOCK (GCLK counter, 24-bit)
 
 // The ring is written once, front to back, and flushed (written back) before the RDP reads
@@ -276,14 +335,17 @@ K64_INLINE void k64_rdp_pipe_guard(void) {
     k64_rdps.stat_syncs_pipe++;
   }
 }
+// Emits SET_OTHER_MODES (K64_OM_*) unless it is already the current value.
 K64_INLINE void k64_rdp_set_other_modes(u64 om) {
   if (om == k64_rdps.other_modes) return;
   k64_rdp_pipe_guard(); k64_rdps.other_modes = om; k64_rdp_put(k64_rdpc_other_modes(om));
 }
+// Emits SET_COMBINE (K64_CC_*) unless it is already the current value.
 K64_INLINE void k64_rdp_set_combine(u64 cc) {
   if (cc == k64_rdps.combine) return;
   k64_rdp_pipe_guard(); k64_rdps.combine = cc; k64_rdp_put(k64_rdpc_combine(cc));
 }
+// Emits SET_CONVERT (see k64_rdpc_set_convert); always sent, not cached.
 K64_INLINE void k64_rdp_set_convert(int k0, int k1, int k2, int k3, int k4, int k5) {
   k64_rdp_pipe_guard(); k64_rdp_put(k64_rdpc_set_convert(k0, k1, k2, k3, k4, k5));
 }
@@ -296,6 +358,7 @@ K64_RDP_COLOR_SETTER(fill_color, fill_color, k64_rdpc_fill_color(c))
 K64_RDP_COLOR_SETTER(env_color, env_color, k64_rdpc_env_color(c))
 K64_RDP_COLOR_SETTER(blend_color, blend_color, k64_rdpc_blend_color(c))
 K64_RDP_COLOR_SETTER(fog_color, fog_color, k64_rdpc_fog_color(c))
+// Emits SET_PRIM_COLOR (RGBA8888, LOD fields 0) unless it is already the current value; no pipe sync.
 K64_INLINE void k64_rdp_set_prim_color(u32 c) {
   if (c == k64_rdps.prim_color) return;
   // PRIM color is latched per primitive (no pipe sync needed, n64brew/libdragon rdpq).
@@ -314,3 +377,6 @@ void k64_rdp_attach(u32 fmt, u32 siz, u32 width, u32 height, void *color, void *
 // Fill the attached color image with `fill` (16bpp: two packed pixels, e.g. k64_rgba16(c)*0x10001)
 // and, if clear_z, the attached Z buffer with max depth. Leaves FILL mode set.
 void k64_rdp_clear(u32 fill, bool clear_z);
+// Fill only the attached Z buffer with max depth (scenes that cover every pixel need no color
+// clear). Leaves FILL mode set.
+void k64_rdp_clear_z(void);

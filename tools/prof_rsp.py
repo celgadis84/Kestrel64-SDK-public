@@ -54,13 +54,34 @@ class Tel:
         return r.get('data', {})
 
 
+WORDS = {}      # addr -> instruction word of the listing (filled by load_listing)
+ALLW = {}       # (addr, word) -> (label, source) over the main image AND every overlay
+
+
+def lab_of(lst, e, dflt):
+    if 'lab' in e:
+        return (e['lab'], e['src'])
+    if e['imem'] >= 0x1000:
+        return ('<other ucode>', '')
+    return lst.get(e['imem'] & 0xFFF, dflt)
+
+
 def load_listing(path, overlay=None):
     lines, label, cur = {}, '?', None
+    WORDS.clear(); ALLW.clear()
+    alab = '?'
     for l in open(path, encoding='utf-8'):
         l = l.rstrip('\n')
         if l.startswith('; overlay'):       # overlays share slot addresses: main image, then
             cur = l.split()[2]              # the one overlay asked for over its slot
             continue
+        if l.endswith(':') and ' ' not in l:
+            alab = (cur + ':' if cur else '') + l[:-1]
+        elif len(l) > 13 and l[3] == ' ':
+            try:
+                ALLW.setdefault((int(l[:3], 16), int(l[4:12], 16)), (alab, l[14:]))
+            except ValueError:
+                pass
         if cur is not None and cur != overlay:
             continue
         if l.endswith(':') and ' ' not in l:
@@ -68,6 +89,7 @@ def load_listing(path, overlay=None):
             continue
         addr = int(l[:3], 16)
         lines[addr] = (label, l[14:])
+        WORDS[addr] = int(l[4:12], 16)
     return lines
 
 
@@ -118,9 +140,14 @@ def main():
         if a.pad:      # held for the whole run
             t.q('pad.set', buttons=a.pad, stick_x=0, stick_y=0, polls=-1)
         if a.fields:
-            t.q('frame.advance', fields=int(a.warmup * 60), timeout_ms=120000)
+            def advance(n):     # in steps, each well inside the socket timeout
+                while n > 0:
+                    k = min(n, 60)
+                    t.q('frame.advance', fields=k, timeout_ms=25000)
+                    n -= k
+            advance(int(a.warmup * 60))
             t.q('prof.start')
-            t.q('frame.advance', fields=a.fields, timeout_ms=300000)
+            advance(a.fields)
         else:
             time.sleep(a.warmup)
             t.q('prof.start')
@@ -138,6 +165,21 @@ def main():
 def report(a, d):
     lst = load_listing(a.listing, a.overlay)
     ents = d.get('top') or d.get('entries') or d.get('hot') or []
+    if d.get('tagged'):
+        # (IMEM slot, word)-keyed samples: exact attribution when overlays share addresses.
+        # Entries whose word is not the listing's word at that address go to <other ucode>.
+        # Stalls/pairs exist only per slot (not per word), so they are dropped in this mode.
+        ents = []
+        for e in d['tagged']:
+            ad = e['imem'] & 0xFFF
+            if WORDS.get(ad) == e['word']:
+                ents.append(dict(e))
+            elif (ad, e['word']) in ALLW:          # same listing, another overlay over the slot
+                lb, sr = ALLW[(ad, e['word'])]
+                ents.append(dict(e, lab=lb, src=sr))
+            else:
+                ents.append(dict(e, imem=0x1000 + ad))   # not in listing -> '<other ucode>'
+        print('(tagged profile: stalls/pairs dropped; overflow=%d)' % d.get('taggedOverflow', 0))
     if a.timing:
         report_timing(lst, ents, d.get('timing', {}), a.top)
         if a.routine:
@@ -151,7 +193,7 @@ def report(a, d):
     total = d.get('total') or sum(e['count'] for e in ents) or 1
     per = {}
     for e in ents:
-        lab = lst.get(e['imem'] & 0xFFF, ('<unknown>', ''))[0]
+        lab = lab_of(lst, e, ('<unknown>', ''))[0]
         per[lab] = per.get(lab, 0) + e['count']
     print('RSP samples: %d' % total)
     print('\n-- per routine --')
@@ -159,7 +201,7 @@ def report(a, d):
         print('%6.2f%%  %10d  %s' % (100.0 * c / total, c, lab))
     print('\n-- hottest instructions --')
     for e in sorted(ents, key=lambda e: -e['count'])[:a.top]:
-        lab, src = lst.get(e['imem'] & 0xFFF, ('?', '?'))
+        lab, src = lab_of(lst, e, ('?', '?'))
         print('%6.2f%%  %03X  %-14s %s' % (100.0 * e['count'] / total, e['imem'] & 0xFFF, lab, src))
 
 
@@ -167,7 +209,7 @@ def report_timing(lst, ents, tm, top):
     tot = sum(e.get('cycles', 0) for e in ents) or 1
     per = {}
     for e in ents:
-        lab = lst.get(e['imem'] & 0xFFF, ('<unknown>', ''))[0]
+        lab = lab_of(lst, e, ('<unknown>', ''))[0]
         r = per.setdefault(lab, [0, 0, 0, 0])
         r[0] += e.get('cycles', 0); r[1] += e['count']; r[2] += e.get('stalls', 0); r[3] += e.get('pairs', 0)
     print('timing: %s' % json.dumps(tm, sort_keys=True))
@@ -177,7 +219,7 @@ def report_timing(lst, ents, tm, top):
         print('%6.2f%% %11d %11d %10d %10d %5.2f  %s' % (100.0 * c / tot, c, n, st, pr, n / c if c else 0, lab))
     print('\n-- most expensive instructions (cycles, stalls) --')
     for e in sorted(ents, key=lambda e: -e.get('cycles', 0))[:top]:
-        lab, src = lst.get(e['imem'] & 0xFFF, ('?', '?'))
+        lab, src = lab_of(lst, e, ('?', '?'))
         print('%6.2f%% %9d st %8d  %03X  %-14s %s' % (100.0 * e.get('cycles', 0) / tot, e.get('cycles', 0),
                                                     e.get('stalls', 0), e['imem'] & 0xFFF, lab, src))
 

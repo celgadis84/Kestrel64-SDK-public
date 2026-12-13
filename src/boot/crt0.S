@@ -28,6 +28,18 @@ _start:
     lui     $t0, 0x0100
     ctc1    $t0, $31
 
+    # ---- before touching RDRAM: halt an RSP the previous program (flashcart menu, soft reset) left running, so it
+    # cannot DMA over the image being loaded, and blank the VI (it may still scan the old program's framebuffer, which
+    # the load overwrites: garbage stripes on screen until our display init). k64_runtime_init quiesces the rest.
+    lui     $t0, 0xA404
+    li      $t2, 0xAE                       # SP_STATUS: SET_HALT | CLR_BROKE | CLR_INTR | CLR_SSTEP | CLR_INTR_BREAK
+    sw      $t2, 0x10($t0)
+1:  lw      $t2, 0x18($t0)                  # SP_DMA_BUSY: a DMA the old program queued must not land in the new image
+    andi    $t2, $t2, 1
+    bnez    $t2, 1b
+    nop
+    lui     $t0, 0xA440
+    sw      $zero, 0x00($t0)                # VI_CTRL = 0: blank
     # ---- load the part of the image beyond the 1 MiB boot copy (if any) -------------
     lui     $t0, %hi(__boot_copy_end)       # RAM address where the IPL3 copy stopped
     addiu   $t0, $t0, %lo(__boot_copy_end)
@@ -123,6 +135,387 @@ k64_exception_entry:
     addiu   $k0, $k0, -(8 << 2)
     beqz    $k0, k64_thread_sys # 8: syscall
     nop
+    addiu   $k1, $k0, -((15 - 8) << 2)
+    beqz    $k1, k64_fpe_entry  # 15: floating point (NaN operand -> emulated, see below)
+    nop
+    # 2/3: TLB miss on load / fetch / store -> the pager (k64/vm.h) when it is linked in;
+    # 1: TLB modification (store to a page mapped read-only) -> the pager's dirty tracking
+    addiu   $k0, $k0, (8 - 1) << 2
+    beqz    $k0, 1f
+    addiu   $k0, $k0, -(1 << 2)
+    sltiu   $k0, $k0, 8
+    beqz    $k0, k64_exc_fault
+    lui     $k1, %hi(k64_vm_refill)
+    addiu   $k1, $k1, %lo(k64_vm_refill)
+    beqz    $k1, k64_exc_fault
+    nop
+    jr      $k1
+    nop
+1:  lui     $k1, %hi(k64_vm_mod)
+    addiu   $k1, $k1, %lo(k64_vm_mod)
+    beqz    $k1, k64_exc_fault
+    nop
+    jr      $k1
+    nop
+    .weak   k64_vm_refill
+    .weak   k64_vm_mod
+
+# ---- FPU "unimplemented operation" ---------------------------------------------------------
+# With FS set (no denormal traps) and no enables, the VR4300 still traps when an operand is a
+# NaN (or the result of a conversion does not fit): the E cause bit, which cannot be masked.
+# Code written for FPUs that never trap (x87 / SSE in ported PC code, which carries NaNs
+# through) would crash. The instruction is emulated as those FPUs answer: a quiet NaN in the
+# destination format (MIPS legacy encoding), the integer "indefinite" 0x80000000.. for
+# conversions to W / L, false for compares. Then the causes are cleared and the instruction
+# skipped; in a delay slot, the branch before it is evaluated (GPRs read through a table) and
+# EPC set to its target or past the slot. Anything else is a fault.
+# K64_DAZ sh: FPR number (insn >> sh) & 31 of the S / D instruction in $9: if it holds a
+# subnormal, write back its sign alone (signed zero) and set $8. Uses $10, $11, $k0, $k1.
+    .macro K64_DAZ sh
+    srl     $10, $9, \sh
+    andi    $10, $10, 31
+    sll     $10, $10, 3
+    lui     $k0, %hi(.Lfpr_rd)
+    addiu   $k0, $k0, %lo(.Lfpr_rd)
+    addu    $k0, $k0, $10
+    lui     $k1, %hi(.Ldr\@)
+    jr      $k0
+    addiu   $k1, $k1, %lo(.Ldr\@)
+.Ldr\@:
+    srl     $k0, $9, 21
+    andi    $k0, $k0, 1
+    bnez    $k0, .Ldd\@         # fmt D
+    nop
+    sll     $k0, $11, 1         # S: |x| (low word)
+    srl     $k0, $k0, 1
+    beqz    $k0, .Ldn\@
+    lui     $k1, 0x0080
+    sltu    $k0, $k0, $k1
+    beqz    $k0, .Ldn\@         # normal, inf or NaN
+    nop
+    lui     $k0, 0x8000         # keep the sign (bit 31) and the upper word
+    b       .Ldw\@
+    and     $11, $11, $k0
+.Ldd\@:
+    dsll    $k0, $11, 1         # D: |x| << 1
+    beqz    $k0, .Ldn\@
+    dsrl32  $k1, $k0, 21        # exponent
+    bnez    $k1, .Ldn\@
+    ori     $k0, $zero, 1
+    dsll32  $k0, $k0, 31
+    and     $11, $11, $k0
+.Ldw\@:
+    ori     $8, $8, 1
+    lui     $k0, %hi(.Lfpr_wr)
+    addiu   $k0, $k0, %lo(.Lfpr_wr)
+    addu    $k0, $k0, $10
+    lui     $k1, %hi(.Ldn\@)
+    jr      $k0
+    addiu   $k1, $k1, %lo(.Ldn\@)
+.Ldn\@:
+    .endm
+k64_fpe_entry:
+    lui     $k1, %hi(k64_fpe_save)
+    addiu   $k1, $k1, %lo(k64_fpe_save)
+    sd      $8, 0($k1)
+    sd      $9, 8($k1)
+    sd      $10, 16($k1)
+    sd      $11, 24($k1)
+    cfc1    $9, $31
+    srl     $10, $9, 17         # E: unimplemented operation
+    andi    $10, $10, 1
+    beqz    $10, 9f
+    mfc0    $k0, $13            # Cause
+    mfc0    $8, $14
+    bltz    $k0, 1f             # BD: the instruction sits in the delay slot of the one at EPC
+    nop
+    b       12f
+    nop
+1:  addiu   $8, $8, 4
+12: lw      $9, 0($8)           # the instruction
+    srl     $10, $9, 26
+    addiu   $10, $10, -0x11     # COP1
+    bnez    $10, 9f
+    andi    $10, $9, 63         # funct
+    # Subnormal operands (S / D): the VR4300 traps on them even with FS set. x87 / SSE code
+    # expects them to be used as values; flushing them to signed zero (DAZ) and running the
+    # instruction again gives the result FS gives for a subnormal result, instead of a NaN that
+    # would spread through the program (camera positions, matrices...).
+    srl     $11, $9, 21
+    andi    $11, $11, 31
+    addiu   $11, $11, -16
+    sltiu   $11, $11, 2
+    beqz    $11, 59f            # not S / D
+    move    $8, $zero           # set if an operand was flushed
+    K64_DAZ 11                  # fs
+    andi    $11, $9, 63
+    sltiu   $k0, $11, 4
+    bnez    $k0, 52f            # add sub mul div: ft too
+    sltiu   $k0, $11, 0x30
+    bnez    $k0, 53f
+    nop
+52: K64_DAZ 16                  # ft (also c.cond)
+53: beqz    $8, 59f
+    nop
+    cfc1    $11, $31            # clear the causes, run it again (EPC unchanged)
+    lui     $10, 0xfffc
+    ori     $10, $10, 0x0fff
+    and     $11, $11, $10
+    ctc1    $11, $31
+    lui     $k1, %hi(k64_fpe_daz)
+    addiu   $k1, $k1, %lo(k64_fpe_daz)
+    lw      $k0, 0($k1)
+    addiu   $k0, $k0, 1
+    sw      $k0, 0($k1)
+    lui     $k1, %hi(k64_fpe_save)
+    addiu   $k1, $k1, %lo(k64_fpe_save)
+    ld      $8, 0($k1)
+    ld      $9, 8($k1)
+    ld      $10, 16($k1)
+    ld      $11, 24($k1)
+    nop
+    eret
+59: andi    $10, $9, 63         # funct
+    sltiu   $11, $10, 0x30
+    bnez    $11, 1f
+    nop
+    cfc1    $11, $31            # c.cond: unordered -> condition false
+    lui     $10, 0x0080
+    nor     $10, $10, $zero
+    b       8f
+    and     $11, $11, $10
+1:  srl     $11, $9, 21
+    andi    $11, $11, 31        # fmt: 16 S, 17 D, 20 W, 21 L
+    addiu   $k0, $10, -0x20
+    beqz    $k0, 2f             # cvt.s
+    addiu   $k0, $10, -0x21
+    beqz    $k0, 3f             # cvt.d
+    addiu   $k0, $10, -0x24
+    beqz    $k0, 4f             # cvt.w
+    addiu   $k0, $10, -0x25
+    beqz    $k0, 5f             # cvt.l
+    sltiu   $k0, $10, 8
+    bnez    $k0, 6f             # add sub mul div sqrt abs mov neg: format of the operands
+    sltiu   $k0, $10, 0x0c
+    bnez    $k0, 5f             # round / trunc / ceil / floor .l
+    nop
+    b       4f                  # ... .w
+    nop
+6:  addiu   $k0, $11, -17
+    bnez    $k0, 2f
+    nop
+3:  lui     $10, 0x7ff7         # double quiet NaN 0x7ff7ffffffffffff
+    ori     $10, $10, 0xffff
+    dsll32  $10, $10, 0
+    addiu   $k0, $zero, -1
+    dsrl32  $k0, $k0, 0
+    b       7f
+    or      $10, $10, $k0
+2:  lui     $10, 0x7fbf         # single quiet NaN 0x7fbfffff
+    b       7f
+    ori     $10, $10, 0xffff
+5:  lui     $10, 0x8000         # long indefinite
+    b       7f
+    dsll32  $10, $10, 0
+4:  lui     $10, 0x8000         # word indefinite
+7:  srl     $11, $9, 6
+    andi    $11, $11, 31        # fd
+    sll     $11, $11, 3
+    lui     $k0, %hi(10f)
+    addiu   $k0, $k0, %lo(10f)
+    addu    $k0, $k0, $11
+    jr      $k0
+    nop
+10:
+    .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    b       11f
+    dmtc1   $10, $f\n
+    .endr
+11: cfc1    $11, $31
+8:  lui     $10, 0xfffc         # clear the cause bits (17..12)
+    ori     $10, $10, 0x0fff
+    and     $11, $11, $10
+    ctc1    $11, $31
+    mfc0    $k0, $13
+    bltz    $k0, 20f
+    mfc0    $8, $14
+    b       30f
+    addiu   $8, $8, 4           # next instruction
+    # Delay slot: the branch at EPC is resolved here ($8 = its address, $10 = taken).
+20: lw      $9, 0($8)           # the branch
+    srl     $10, $9, 26
+    beqz    $10, 21f            # SPECIAL: jr / jalr
+    addiu   $k0, $10, -1
+    beqz    $k0, 22f            # REGIMM: bltz bgez (+likely, +al)
+    addiu   $k0, $10, -2
+    beqz    $k0, 23f            # j
+    addiu   $k0, $10, -3
+    beqz    $k0, 24f            # jal
+    addiu   $k0, $10, -0x11
+    beqz    $k0, 25f            # bc1f / bc1t (+likely)
+    andi    $k0, $10, 0x2C
+    xori    $k0, $k0, 4
+    bnez    $k0, 9f             # not beq bne blez bgtz (+likely)
+    srl     $11, $9, 21
+    andi    $11, $11, 31        # rs
+    lui     $k1, %hi(26f)
+    b       40f
+    addiu   $k1, $k1, %lo(26f)
+26: sd      $10, 32($k0)        # rs value ($k0 = k64_fpe_save after the read)
+    srl     $11, $9, 16
+    andi    $11, $11, 31        # rt
+    lui     $k1, %hi(27f)
+    b       40f
+    addiu   $k1, $k1, %lo(27f)
+27: ld      $11, 32($k0)        # $11 = rs, $10 = rt
+    srl     $k0, $9, 26
+    andi    $k0, $k0, 3         # 0 beq, 1 bne, 2 blez, 3 bgtz
+    beqz    $k0, 1f
+    addiu   $k0, $k0, -1
+    beqz    $k0, 2f
+    addiu   $k0, $k0, -1
+    beqz    $k0, 3f
+    nop
+    b       28f
+    slt     $10, $zero, $11     # bgtz
+1:  xor     $10, $11, $10
+    b       28f
+    sltiu   $10, $10, 1         # beq
+2:  xor     $10, $11, $10
+    b       28f
+    sltu    $10, $zero, $10     # bne
+3:  b       28f
+    slti    $10, $11, 1         # blez
+22: srl     $11, $9, 21
+    andi    $11, $11, 31
+    lui     $k1, %hi(29f)
+    b       40f
+    addiu   $k1, $k1, %lo(29f)
+29: slt     $11, $10, $zero     # rs < 0
+    srl     $k0, $9, 16
+    andi    $k0, $k0, 1         # 1: bgez
+    xor     $10, $11, $k0
+    srl     $k0, $9, 20
+    andi    $k0, $k0, 1         # al: link whether taken or not
+    beqz    $k0, 28f
+    nop
+    b       28f
+    addiu   $31, $8, 8
+24: addiu   $31, $8, 8          # jal
+23: sll     $10, $9, 6          # j: the 26-bit index << 2, in the delay slot's 256 MB region
+    srl     $10, $10, 4
+    addiu   $11, $8, 4
+    lui     $k0, 0xF000
+    and     $11, $11, $k0
+    b       30f
+    or      $8, $11, $10
+25: cfc1    $11, $31
+    srl     $11, $11, 23
+    andi    $11, $11, 1         # C
+    srl     $k0, $9, 16
+    andi    $k0, $k0, 1         # 1: bc1t
+    xor     $10, $11, $k0
+    b       28f
+    xori    $10, $10, 1
+21: andi    $k0, $9, 0x3E
+    xori    $k0, $k0, 8
+    bnez    $k0, 9f             # not jr / jalr
+    srl     $11, $9, 21
+    andi    $11, $11, 31
+    lui     $k1, %hi(31f)
+    b       40f
+    addiu   $k1, $k1, %lo(31f)
+31: andi    $k0, $9, 1
+    beqz    $k0, 32f            # jr
+    srl     $k0, $9, 11
+    andi    $k0, $k0, 31
+    xori    $k0, $k0, 31
+    bnez    $k0, 9f             # jalr to a register other than ra: not handled
+    nop
+    addiu   $31, $8, 8
+32: b       30f
+    move    $8, $10
+28: beqz    $10, 30f            # taken: EPC + 4 + offset, else past the delay slot
+    addiu   $8, $8, 8
+    sll     $11, $9, 16
+    sra     $11, $11, 14
+    addu    $8, $8, $11
+    addiu   $8, $8, -4
+30: mtc0    $8, $14
+    lui     $k1, %hi(k64_fpe_save)
+    addiu   $k1, $k1, %lo(k64_fpe_save)
+    lw      $k0, 40($k1)        # k64_fpe_count
+    addiu   $k0, $k0, 1
+    sw      $k0, 40($k1)
+    sw      $8, 44($k1)         # where it resumes
+    ld      $8, 0($k1)
+    ld      $9, 8($k1)
+    ld      $10, 16($k1)
+    ld      $11, 24($k1)
+    nop
+    eret
+    # $10 = GPR number $11 of the interrupted code, back to $k1 with $k0 = k64_fpe_save
+    # ($8..$11 come from the save area, $k0 / $k1 read as 0).
+40: sll     $k0, $11, 3
+    lui     $10, %hi(41f)
+    addiu   $10, $10, %lo(41f)
+    addu    $10, $10, $k0
+    lui     $k0, %hi(k64_fpe_save)
+    jr      $10
+    addiu   $k0, $k0, %lo(k64_fpe_save)
+41:
+    .irp n, 0,1,2,3,4,5,6,7
+    jr      $k1
+    or      $10, $\n, $zero
+    .endr
+    .irp n, 0,8,16,24
+    jr      $k1
+    ld      $10, \n($k0)
+    .endr
+    .irp n, 12,13,14,15,16,17,18,19,20,21,22,23,24,25
+    jr      $k1
+    or      $10, $\n, $zero
+    .endr
+    .irp n, 26,27
+    jr      $k1
+    or      $10, $zero, $zero
+    .endr
+    .irp n, 28,29,30,31
+    jr      $k1
+    or      $10, $\n, $zero
+    .endr
+    # $11 = FPR (offset $10 / 8) read or written, back to $k1 (K64_DAZ).
+.Lfpr_rd:
+    .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    jr      $k1
+    dmfc1   $11, $f\n
+    .endr
+.Lfpr_wr:
+    .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    jr      $k1
+    dmtc1   $11, $f\n
+    .endr
+9:  lui     $k1, %hi(k64_fpe_save)
+    addiu   $k1, $k1, %lo(k64_fpe_save)
+    ld      $8, 0($k1)
+    ld      $9, 8($k1)
+    ld      $10, 16($k1)
+    j       k64_exc_fault
+    ld      $11, 24($k1)
+    .pushsection .bss
+    .balign 8
+k64_fpe_save:
+    .space  40                  # $8..$11, then a branch operand
+    .global k64_fpe_count
+k64_fpe_count:                  # instructions emulated so far, then the last resume address
+    .space  8
+    .global k64_fpe_daz
+k64_fpe_daz:                    # traps on a subnormal operand, flushed to zero and run again
+    .space  8
+    .popsection
+
+    .global k64_exc_fault
+k64_exc_fault:
     # k64_exc_frame_t layout: gpr[n] at n * 8 (zero, k0, k1 skipped), then hi, lo, EPC, Status,
     # Cause, BadVAddr, FCSR. t0 is reused as scratch only after its own value is stored.
     lui     $k0, %hi(k64_exc_frame)
@@ -221,14 +614,15 @@ k64_vi_isr:
     sw      $zero, 0x10($k1)    # ack
     andi    $k0, $k0, 1
     sll     $k0, $k0, 3         # field * 8
+    lui     $k1, %hi(k64_vi_field + 16)
+    sw      $k0, %lo(k64_vi_field + 16)($k1)   # two registers only: keep the one field read for the second lookup
     lui     $k1, %hi(k64_vi_field)
     addu    $k1, $k1, $k0
     lw      $k0, %lo(k64_vi_field)($k1)
     lui     $k1, 0xA440
     sw      $k0, 0x04($k1)      # VI_ORIGIN
-    lw      $k0, 0x10($k1)      # two registers only: look the field up again
-    andi    $k0, $k0, 1
-    sll     $k0, $k0, 3
+    lui     $k1, %hi(k64_vi_field + 16)
+    lw      $k0, %lo(k64_vi_field + 16)($k1)
     lui     $k1, %hi(k64_vi_field + 4)
     addu    $k1, $k1, $k0
     lw      $k0, %lo(k64_vi_field + 4)($k1)

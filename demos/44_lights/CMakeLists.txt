@@ -1,0 +1,1 @@
+k64_add_rom(NAME 44_lights SOURCES main.c TITLE "K64 44 POINT LIGHTS")

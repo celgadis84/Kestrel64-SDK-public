@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """kestrel64-sdk ROM file system image: a directory tree packed for k64/romfs.h.
 
-    k64fs.py out.k64fs dir [--pack GLOB ...]
+    k64fs.py out.k64fs dir [--pack GLOB ...] [--dedup]
 
 Files whose path (relative, '/' separators) matches a --pack glob are stored as .k64z
 (tools/k64pack.py) unless that does not make them smaller; k64_romfs_load decodes them.
@@ -37,7 +37,24 @@ def align(n, a=16):
     return (n + a - 1) & ~(a - 1)
 
 
-def build(root, pack_globs):
+def cached_pack(data):
+    """k64pack.pack, with a cache dir ($K64FS_CACHE, keyed by the data's SHA-1): the optimal parse is slow in Python."""
+    d = os.environ.get('K64FS_CACHE')
+    if not d:
+        return k64pack.pack(data)
+    import hashlib
+    os.makedirs(d, exist_ok=True)
+    f = os.path.join(d, hashlib.sha1(data).hexdigest() + '.k64z')
+    if os.path.exists(f):
+        with open(f, 'rb') as g:
+            return g.read()
+    z = k64pack.pack(data)
+    with open(f, 'wb') as g:
+        g.write(z)
+    return z
+
+
+def build(root, pack_globs, dedup=False):
     files = []
     for d, dirs, names in os.walk(root):
         dirs.sort()
@@ -47,7 +64,7 @@ def build(root, pack_globs):
             data = open(full, 'rb').read()
             packed = False
             if any(fnmatch.fnmatch(rel, g) for g in pack_globs):
-                z = k64pack.pack(data)
+                z = cached_pack(data)
                 if len(z) < len(data):
                     data, packed = z, True
             files.append((fnv1a(rel.encode()), rel, data, packed))
@@ -64,9 +81,15 @@ def build(root, pack_globs):
     dir_size = align(base + len(names))
     pos = dir_size
     entries, blobs = b'', b''
+    seen = {}       # dedup: identical stored bytes (and packed flag) are written once, the entries share the offset
     for f, no in zip(files, name_off):
         size = len(f[2])
+        key = (f[3], f[2])
+        if dedup and size and key in seen:
+            entries += struct.pack('>IIII', f[0], no, seen[key], size | (PACKED if f[3] else 0))
+            continue
         entries += struct.pack('>IIII', f[0], no, pos, size | (PACKED if f[3] else 0))
+        seen[key] = pos
         blob = f[2] + bytes(align(size) - size)
         blobs += blob
         pos += len(blob)
@@ -84,9 +107,12 @@ def main():
         i = args.index('--pack')
         globs.append(args[i + 1])
         del args[i:i + 2]
+    dedup = '--dedup' in args
+    if dedup:
+        args.remove('--dedup')
     if len(args) != 2:
         sys.exit(__doc__)
-    img, files = build(args[1], globs)
+    img, files = build(args[1], globs, dedup)
     open(args[0], 'wb').write(img)
     print('k64fs: %d files, %d bytes (%d packed)' % (len(files), len(img), sum(f[3] for f in files)))
 

@@ -49,6 +49,12 @@ extra microcode (`UCODE`), assets (`TEXTURES`, `SOUNDS`, `FONTS`, `MODELS`, `MUS
 `ROMFS` ...) and `NO_LOGO`. The full list, with what each asset kind becomes in C, is the
 comment at the top of `cmake/k64.cmake`.
 
+Every ROM gets the n64brew [Advanced Homebrew ROM Header](https://n64brew.dev/wiki/ROM_Header):
+game ID `ED`, the save type and the region-free bit in byte 0x3F, and the controller types
+in 0x34-0x37 (`CONTROLLERS 01,00,ff,ff`: 01 Rumble Pak, 02 Controller Pak, 03 Transfer Pak,
+80 mouse, ff nothing). Flashcart menus and emulators (ares, mupen64plus, gopher64...) pick
+the save type from it, and so does `k64_save_init()`.
+
 ## 4. Running it
 
 - **Emulator**: the SDK is developed against kestrel64; `tools/run_kestrel.sh rom.z64 out.png`
@@ -98,6 +104,9 @@ Three rules that every N64 program has to follow, and that the SDK does not hide
 3. **Memory banks.** Framebuffers, Z buffer and textures each get their own 1 MiB region
    (`K64_ZONE_FB`, `K64_ZONE_Z`, heap), so the RDP's reads and writes do not fight over one
    RDRAM bank. `k64_mem_alloc(zone, size, align)` places them.
+   Development RDRAM: `k64_mem_init` accepts 4, 8 and (devkit-sized machines, emulator
+   `KESTREL_RDRAM=12|16|32`) up to 32 MiB; past 8 MiB it probes in 2 MiB steps. A real console
+   has 8 MiB, so fit it there before release.
 
 ## 7. 3D: the kgfx microcode
 
@@ -121,8 +130,84 @@ k64_kgfx_run(&l);                          // starts the RSP, returns at once
 k64_kgfx_wait();
 ```
 
-There is no matrix stack: each `mtx` is the full transform. Commands, limits and the vertex
-format are in `docs/KGFX.md`; render modes in `docs/RDP-MODES.md`.
+**Pipeline the frame.** CPU, RSP and RDP run in parallel; a loop that updates, draws, then
+waits at once serialises them (frame = CPU + RSP/RDP). Overlap instead: update frame N on the
+CPU while the list of frame N-1 still runs, then wait, finish N-1 (post, HUD, show) and kick N
+(`demos/100_sea`):
+
+```c
+for (;;) {
+  input, game logic, camera, k64_water_update ...  // CPU-only state, or double-buffered
+  if (prev_fb) { k64_kgfx_wait(); post / HUD on prev_fb; k64_display_show(prev_fb); }
+  sky / wind / glow / audio buffers the list reads    // after the wait: the last list read them
+  fb = k64_display_acquire(); ... draw(); k64_kgfx_run(); prev_fb = fb;   // no wait here
+}
+```
+
+Anything the RSP reads (vertices, particle blocks, matrices) must not be rewritten while the
+previous list is in flight: build it after the wait, or keep two copies (`k64_water_t` keeps
+two vertex buffers and alternates them in `k64_water_update`).
+
+The RSP has no matrix stack: each `mtx` is the full transform. Compose hierarchies on the CPU
+with `k64/mtxstack.h` (below). Commands, limits and the vertex format are in `docs/KGFX.md`;
+render modes in `docs/RDP-MODES.md`.
+
+### CPU math (demo 33)
+
+All column-major `m[col][row]`, right-handed, clip z -w..w, no libm.
+
+- `k64/fmath.h`: `k64_vec3_*` (add, sub, scale, dot, cross, len, normalize, lerp);
+  `k64_atan2f` / `k64_asinf` / `k64_acosf` (error < 1e-3 rad); `k64_mat4_ortho`,
+  `k64_mat4_inverse_affine`, `k64_mat4_inverse` (0 if singular), `k64_mat4_mul_vec3` (w=1) /
+  `k64_mat4_mul_dir` (w=0); quaternions `k64_quat_*` (from_axis_angle, mul, normalize, nlerp,
+  slerp, rotate_vec3, to_mat4) and `k64_mat4_from_trs`; `k64_project` (world point + MVP +
+  viewport -> pixels, y down; 0 when behind the camera).
+- `k64/frustum.h`: `k64_frustum_from_matrix(&f, &viewproj)`, then `k64_frustum_sphere` /
+  `k64_frustum_aabb` (0 outside, 1 inside or cutting), `k64_frustum_aabb_xform` for a box moved
+  by a model matrix and `k64_model_visible(&f, &model, &world)` for baked models (uses the
+  header bounds, valid for every animation frame).
+- `k64/lod.h`: `k64_lod_px(&viewproj, centre, radius, H)` (projected radius in pixels), then
+  `lvl = k64_lod_pick(&table, lvl, px)` with per-level pixel thresholds, a hysteresis band and
+  a global detail scale. Feed it to `k64_model_draw_lod` or to your own procedural levels (101).
+- `k64/mtxstack.h`: 16-level `k64_mtxstack_t` with push / pop / load / mul / translate /
+  rotate_x|y|z / scale / top (post-multiplying, like glTranslate). Emit the result with
+  `k64_mtxstack_to_fixed(&mtx, &s, &viewproj, 1.f / UNIT)` and `k64_kgfx_mtx`.
+
+### Heap and minimal libc (demo 36)
+
+`k64/heap.h`. The zones of `mem.h` never give memory back; the heap adds `free` / `realloc`
+on top of one block of them (or any RDRAM range).
+
+- `k64_heap_init(&h, base, size)` then `k64_heap_malloc / calloc / memalign / realloc / free(&h, ...)`:
+  boundary tags (16-byte header, 16-byte aligned payloads, no header shares a D$ line with a
+  payload), coalescing on free, 32 segregated free lists + bitmap. They return NULL when full.
+  `k64_heap_stats` (used / free / largest block) and `k64_heap_check` (0 = healthy) for debugging;
+  double free and foreign pointers panic. Not thread-safe: mask IRQs around calls if several
+  contexts allocate.
+- Default heap: `k64_malloc / calloc / memalign / realloc / free`. The first call (or
+  `k64_heap_init_default(size)`) takes `size` bytes from the planner's heap zone (0 = half of the
+  largest free chunk, so `k64_mem_alloc(K64_ZONE_HEAP, ...)` keeps working). `k64_mem_init` drops it.
+  `k64_heap_add_default(base, size)` adds up to 3 more ranges (e.g. what the colour-buffer zone
+  leaves free): allocation tries the main region first, free / realloc find the owner by address.
+- `k64_heap_set_oom(fn)`: out-of-memory hook of the default heap. When an allocation finds no
+  room, `fn(size)` may give memory back and return true: the allocation is retried (and `fn`
+  asked again while it returns true). Typical use: a pool that grew from the heap lends its
+  memory back, e.g. the paged data region (`k64/vm.h`): pieces added with
+  `k64_vm_data_add_heap_pool` (from a grow hook) are handed back by `k64_vm_data_shrink()`,
+  which moves the newest piece's units to free / clean / zero frames or to the swap and frees
+  it. `fn` is never re-entered (its own allocations fail plainly).
+- `k64_memalign_top(align, size)` (`k64_heap_memalign_top` per heap): carved from the end of the
+  highest free block that fits. Big buffers that live long (caches, pools, a presenter's copy)
+  go there, so the short-lived allocations of a level load fill the low part without holes
+  between them. It walks every block: for a few big calls, not per-frame use.
+- `k64_malloc_uncached(size)`: block returned through its KSEG1 alias for RCP mailboxes; the lines
+  are written back + invalidated first. Release it with `k64_free`. Big RCP buffers stay cached:
+  `k64_dcache_writeback` before the RCP reads, `k64_dcache_invalidate` before the CPU reads.
+- libc (all `k64_`-prefixed; the standard names belong to `compat/libc`): `k64_strcpy / strncpy /
+  strcat / strnlen / strchr / strrchr / strstr / memchr / strdup`, `k64_strtol / strtoul / atoi`,
+  `k64_abs`, `k64_qsort` (in place, O(n log n) worst case). `mem*`, `strlen`, `strcmp`, `strncmp`
+  already exist (`src/rt/string.c`); `k64_snprintf` / `k64_vsnprintf` handle `%d %i %u %x %X %p %c
+  %s[.prec] %f`, flags `-` `0`, width, precision, `l` `ll` `z`.
 
 ## 8. Where things are
 
@@ -138,9 +223,12 @@ format are in `docs/KGFX.md`; render modes in `docs/RDP-MODES.md`.
 | `video.h` | K64V video playback (RSP decode) | VIDEO.md, 29 |
 | `pad.h`, `joybus.h`, `pak.h`, `tpak.h`, `rtc.h` | controllers, raw joybus, Controller/Rumble/Transfer Pak, cartridge clock | PAK.md, 15, 27, 28 |
 | `save.h` | EEPROM / SRAM / FlashRAM | 14 |
+| `save_slots.h` | versioned slots + CRC32 over `save.h` or a Controller Pak note | 14 |
 | `pi.h`, `pack.h`, `romfs.h`, `sd.h` | cartridge DMA, LZ4 assets, ROM file system, flashcart SD + FAT | PACK.md, 19, 26 |
-| `mem.h` | RDRAM zones and arenas | 31 |
-| `cpu.h`, `timer.h`, `fmath.h` | COP0, cache, Count timing, deadline timers, float math without libm | 17 |
+| `usb.h`, `debug.h` | flashcart USB link (SummerCart64, 64drive), `k64_debugf`, asserts, IS-Viewer | 39 |
+| `mem.h`, `heap.h` | RDRAM zones and arenas, malloc/free heap + minimal libc | 31, 36 |
+| `cpu.h`, `timer.h`, `fmath.h` | COP0, cache, Count timing, deadline timers, float math without libm | 17, 33 |
+| `frustum.h`, `mtxstack.h`, `lod.h` | CPU frustum culling, matrix stack for hierarchies, level of detail pick | 33, 101 |
 | `thread.h`, `reset.h` | opt-in threads + message queues, reset button / NMI | SCHEDULER.md, 18, 25 |
 | `rsp.h`, `hw.h` | load and run your own microcode, raw register map | RSP-RESIDENCY.md, 04 |
 | `debug.h` | `k64_printf`, asserts, panic, crash screen | 32 |
@@ -157,3 +245,16 @@ allocates and how it fails; the headers are the reference.
   `demos/27_tpak/mkgbrom.py`). A ROM far slower than that is hung, not slow.
 - `tools/test/check_k64rsp.py` (RSP assembler vs armips golden output) and
   `tools/test/check_k64pack.py` (LZ4 packer round trip) cover the host tools.
+
+## Debug output over USB (`k64/usb.h`, demo 39)
+
+`k64_debugf(fmt, ...)` writes to the IS-Viewer port (emulators) and, if `k64_usb_init()` found a
+SummerCart64 or 64drive, to the PC as `K64_USB_TEXT` frames; `K64_ASSERT` and `k64_panic` messages
+go the same way. Read them with `python tools/k64usb.py COMx` (pyserial). Raw API:
+`k64_usb_write(type, buf, len)` (frames `'K64' type len32be data`, up to 4080 bytes each, D$ and PI
+alignment handled), `k64_usb_poll()` / `k64_usb_read()` (SC64 only). Every wait times out, so a
+missing host never hangs the game. Status: SC64 detection and the failure path are exercised in
+kestrel64 (it emulates the SC64 SD registers, not USB, so writes return false there); the data path
+of both carts, and 64drive detection, are written from the vendor register docs and untested on
+hardware. 64drive stages data in the last 8 KiB of the first 64 MiB of cart SDRAM (keep ROMs under
+63 MiB). EverDrive USB is not supported.

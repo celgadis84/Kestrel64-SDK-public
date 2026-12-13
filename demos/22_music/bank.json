@@ -1,0 +1,12 @@
+{
+  "programs": {
+    "0": { "wav": "lead.wav", "loop": 1024, "root": 69, "volume": 100, "attack": 8, "decay": 300, "sustain": 80, "release": 120 },
+    "1": { "wav": "bass.wav", "loop": 1024, "root": 45, "volume": 120, "attack": 2, "decay": 200, "sustain": 70, "release": 40 },
+    "3": { "wav": "lead.wav", "format": "pcm", "loop": 1024, "root": 69 }
+  },
+  "drums": {
+    "36": { "wav": "kick.wav", "volume": 127, "release": 30 },
+    "38": { "wav": "snare.wav", "volume": 110, "pan": 8, "release": 60 },
+    "42": { "wav": "hat.wav", "volume": 80, "pan": -20, "release": 20 }
+  }
+}

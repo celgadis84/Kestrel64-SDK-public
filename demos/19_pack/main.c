@@ -1,6 +1,6 @@
 // Demo 19 — compressed assets: ROM-resident .k64z decoded in place while the PI DMA streams
 // it (k64_unpack_rom), checked against a resident copy, timed against a plain PI read of
-// the same raw size. Also the RAM-to-RAM decoder (k64_unpack).
+// the same raw size. Also the RAM-to-RAM decoder (k64_unpack) and the PI read queue (k64_piq).
 #include <k64/k64.h>
 
 
@@ -75,6 +75,39 @@ static void measure(row_t *r, const char *name, u8 *rom, const u8 *ref) {
              r->raw, r->packed, r->packed * 100 / r->raw, r->us_pi, r->us_pz, r->us_unpack, r->us_ram);
 }
 
+// PI queue: a .k64z fetched in uneven chunks through a 4-deep ring (pushes beyond it wait),
+// compared with one synchronous read; guard bytes around the buffer must survive.
+static void piq_test(u8 *rom, u32 len) {
+  static k64_piq_req_t req[4];
+  k64_piq_t q;
+  k64_piq_init(&q, req, 4);
+  len &= ~7u;
+  u8 *ref = k64_mem_alloc(K64_ZONE_HEAP, len, 16), *buf = k64_mem_alloc(K64_ZONE_HEAP, len + 32, 16);
+  k64_pi_read(ref, (u32)rom, len);
+  __builtin_memset(buf, 0xC3, len + 32);
+  u8 *dst = buf + 8;                             // 8-aligned, not line-aligned: partial edge lines
+  static const u32 sz[] = { 8, 1000, 24, 4096, 72, 2000, 8, 512 };
+  u32 off = 0, n = 0, full = 0, last = 0;
+  u64 t0 = k64_time();
+  for (u32 i = 0; off < len; i++) {
+    u32 l = sz[i % 8];
+    if (l > len - off) l = len - off;
+    u32 t;
+    while ((t = k64_piq_push(&q, dst + off, (u32)rom + off, l)) == K64_PIQ_FULL) full++;
+    CHECK(t == n, "piq ticket %u want %u", t, n);
+    last = t;
+    off += l;
+    n++;
+  }
+  CHECK(k64_piq_pending(&q) <= 4, "piq pending %u", k64_piq_pending(&q));
+  k64_piq_flush(&q);
+  u32 us = us_since(t0);
+  CHECK(k64_piq_done(&q, last) && k64_piq_pending(&q) == 0, "piq not drained");
+  CHECK(__builtin_memcmp(dst, ref, len) == 0, "piq data differs");
+  CHECK(buf[7] == 0xC3 && dst[len] == 0xC3 && dst[len + 23] == 0xC3, "piq guard bytes");
+  k64_printf("[19_pack] piq: %u bytes in %u reads, %u full pushes, %u us\n", len, n, full, us);
+}
+
 int main(void) {
   k64_display_init(&(k64_display_cfg_t){ .width = 320, .height = 240, .bpp = K64_BPP16, .buffers = 2 });
   k64_rdp_init();
@@ -89,6 +122,7 @@ int main(void) {
   u32 pn = gen_patterns(pat_ref);
   measure(&rows[3], "pattern", patterns_z, pat_ref);
   CHECK(rows[3].raw == pn, "patterns raw %u vs %u", rows[3].raw, pn);
+  piq_test(shrine_z, rows[1].packed);
   k64_printf("[19_pack] self-test %s (%u failures)\n", fails ? "FAIL" : "PASS", fails);
 
   for (;;) {

@@ -75,7 +75,41 @@ centered box and a pixel-font line.
 Kerning was a binary search over all pairs. Indexing it per left glyph cut the CPU time
 from 3.2 ms to 1.9 ms.
 
+## Through the RSP
+
+`k64_font_target(&list, &buf)` sends every `k64_font_*` and `k64_text_*` draw to a kgfx list until
+`k64_font_target(NULL, NULL)`. The CPU packs 16-byte records and the RSP makes the rectangles, a
+SPRITES batch per sheet. Strings drawn in a row with the same modes share a batch and its single
+texture load. After the list's `k64_kgfx_wait`, call `k64_rdp_forget`, `k64_rmode_forget` and
+`k64_tex_tmem_forget`, then `k64_textbuf_reset` before recording again.
+
+Layout is most of the cost of text (kerning, decoding, line breaks), so moving only the rectangles
+saves little. The large gain comes from text that does not change: record it once into a sublist
+ending in `k64_kgfx_ret`, keep the buffer, and `k64_kgfx_call` it every frame.
+
+| Demo 20 scene, 377 glyphs | CPU per field | Text done in |
+|---|---|---|
+| Directly on the RDP ring | 2.0 ms | 2.25 ms |
+| Recorded every frame | 1.9 ms | 2.39 ms |
+| Recorded once, CALL per frame | 0.02 ms | 0.51 ms |
+
+The times in the last column run from the start of the text to the RDP going idle, so the first
+two include the CPU's layout. The image is identical in all three.
+
+### Horizontal scale (anamorphic 16:9)
+
+`k64_font_set_xscale(xs, pivot_x)` makes everything recorded from then on (text, digits, icons, ui.h textured pieces) narrower or wider by `xs` about `pivot_x`
+(x' = pivot + (x - pivot) * xs, widths * xs, heights unchanged; `xs = 1` = off). The records of the batch become rotated ones (angle 0, 40 bytes, two triangles made by the
+RSP, bilinear): the same emission path as `k64_ui_needle`, nothing drawn by the CPU. A game that draws 3D with the aspect x 4/3 for a 16:9 TV uses 0.75 so its HUD and
+text keep their shape. Set it before the draw and back to 1 after; flat rectangles / bars should be drawn at 1. Only under `k64_font_target`.
+
 ## Fonts shipped
 
 `assets/fonts/`: Lato (SIL OFL 1.1) and m5x7 (Daniel Linssen, free with attribution).
 See its README.
+
+## Glyph-index strings
+
+`k64_font_*` also take strings of `u16` glyph indices ending in `K64_TOK_END` (see the token list in
+`k64/font.h`). The baker (`k64font.py`) can emit them for known texts so no UTF-8 decode happens at run
+time. A font holds up to `K64_FONT_MAX_SHEETS` sheets.
