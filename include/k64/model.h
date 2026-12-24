@@ -144,12 +144,26 @@ void k64_model_set_matmode(k64_model_t *m, const k64_model_matmode_t *mode);
 // Draws every batch of LOD `lod`. Needs the viewport set in the list and K64_MODEL_MAT_LIST_WORDS(
 // m->nmats) free words; leaves the geometry mode of the last batch set.
 void k64_model_draw_mats(k64_kgfx_list_t *l, const k64_model_t *m, u32 lod);
+// The geometry of LOD `lod` alone (bones + the batches' vertex / triangle lists): no texture, modes
+// or geometry mode are sent, the caller sets them. For a second pass over a drawn model (environment
+// map with K64_KGFX_TEXGEN, decal).
+void k64_model_draw_geom(k64_kgfx_list_t *l, const k64_model_t *m, u32 lod);
 // RDP state left by the batches drawn with k64_model_draw_batch: the last load and modes words
 // sent, the last geometry mode. Reset it at the start of a list (and after anything else that
 // changes TMEM, other modes or the geometry mode).
 typedef struct { const u64 *load, *modes; u32 nload, nmodes, tri, tile, cull; } k64_model_batchstate_t;
 // Forgets the state: the next k64_model_draw_batch sends everything.
 K64_INLINE void k64_model_batch_reset(k64_model_batchstate_t *s) { s->load = s->modes = 0; s->nload = s->nmodes = 0; s->tri = s->tile = s->cull = ~0u; }
+// ---- shared material blocks, for static geometry drawn without a k64_model_t --------------------
+// (a level with thousands of pieces: one RDP block per texture instead of one per batch, and no
+// per-model buffers; the caller loads its own matrix and CALLs the baked batch list).
+// Builds the RDP block of a material into c (room for K64_MODEL_MAT_RDP_WORDS words, written back
+// from D$): `matflags` = K64_MODEL_MAT_TEXTURED | _WRAP, `t` = its texture (NULL = none). Returns
+// the block's info word; bits 0-7 are the words used, bits 8-15 the words of the texture load.
+u32 k64_model_mat_block(u64 *c, const k64_model_matmode_t *md, const k64_tex_t *t, u32 matflags);
+// Sends a block and the geometry mode where they differ from `s`, as k64_model_draw_batch does.
+void k64_model_block_draw(k64_kgfx_list_t *l, const k64_model_matmode_t *md, const u64 *c, u32 info,
+                          u32 matflags, const k64_tex_t *t, k64_model_batchstate_t *s);
 // Number of batches with triangles at LOD `lod`.
 K64_INLINE u32 k64_model_batch_count(const k64_model_t *m, u32 lod) { return m->mdraw_n[lod < m->nlods ? lod : m->nlods - 1]; }
 // Batch index (into mats / mtex) of the j-th batch with triangles at LOD `lod`.

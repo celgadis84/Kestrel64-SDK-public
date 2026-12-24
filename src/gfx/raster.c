@@ -412,3 +412,25 @@ void k64_pal_fade(u16 *dst, const u16 *src, u32 n, u32 rgba, u32 amount) {
   }
   k64_dcache_writeback(dst, n * 2);
 }
+
+// Blender de los registros translucidos: normal (P*a + M*(1-a)) o aditivo (P*a + M, sin divide).
+void k64_raster_additive(k64_raster_t *r, bool on) {
+  if (r->n) k64_raster_flush(r);
+  const u64 b = on ? K64_OM_BLEND(K64_BL_IN, K64_BL_A_IN, K64_BL_MEM, K64_BL_B_ONE, 0, 0, 0, 0)
+                   : K64_OM_BLEND(K64_BL_IN, K64_BL_A_IN, K64_BL_MEM, K64_BL_B_1MA, 0, 0, 0, 0);
+  const u64 base = K64_OM_BASE | K64_OM_CYCLE_1 | K64_OM_FORCE_BLEND | K64_OM_IMAGE_READ | b;
+  put64(&r->job.modes[M_XLU][0], k64_rdpc_other_modes(base | K64_OM_TLUT));
+  put64(&r->job.modes[M_RECT][0], k64_rdpc_other_modes(base));
+}
+
+u32 k64_raster_rect(k64_raster_t *r, int x0, int y0, int x1, int y1, u32 rgba) {
+  if (x0 < r->job.view[0]) x0 = r->job.view[0];
+  if (y0 < r->job.view[1]) y0 = r->job.view[1];
+  if (x1 > r->job.view[2]) x1 = r->job.view[2];
+  if (y1 > r->job.view[3]) y1 = r->job.view[3];
+  const bool fill = (rgba & 255) == 255;
+  u32 out = 0;
+  if (fill) out += fill_color(r, (u32)to16(rgba) * 0x10001u);
+  else use_prim(r, rgba);
+  return out + rect_rec(r, fill, x0, x1, y0, y1);
+}

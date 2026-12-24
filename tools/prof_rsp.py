@@ -110,6 +110,7 @@ def main():
     ap.add_argument('--routine', action='append', default=[],
                     help='list every instruction of this routine in IMEM order (repeatable)')
     ap.add_argument('--overlay', help='name the slot addresses after this overlay (clip, audio, part, ...)')
+    ap.add_argument('--state', type=int, help='kestrel64 savestate slot (next to the ROM) loaded before the warm-up')
     ap.add_argument('--fields', type=int, default=0,
                     help='deterministic window: start paused, advance --warmup*60 fields, profile N fields')
     a = ap.parse_args()
@@ -136,6 +137,8 @@ def main():
                 time.sleep(0.1)
         if t is None:
             sys.exit('kestrel64 telemetry did not come up')
+        if a.state is not None:
+            t.q('state.load', slot=a.state)
         if a.pad:      # held for the whole run
             t.q('pad.set', buttons=a.pad, stick_x=0, stick_y=0, polls=-1)
         if a.fields:

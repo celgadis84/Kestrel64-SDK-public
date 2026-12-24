@@ -23,6 +23,7 @@ typedef enum { K64_USB_NONE = 0, K64_USB_SC64 = 1, K64_USB_64DRIVE = 2 } k64_usb
 #define K64_USB_TEXT 0x01        // UTF-8 / ASCII log text (k64_debugf)
 #define K64_USB_BINARY 0x02      // opaque application data
 #define K64_USB_MAX 4080         // payload bytes per frame
+#define K64_USB_RAW_MAX 4096     // largest packet k64_usb_send takes
 
 // Detects the cart and enables the link. Returns the cart found (K64_USB_NONE if none).
 // Safe to call again (returns the cached result).
@@ -40,3 +41,11 @@ bool k64_usb_poll(void);
 // Reads one pending host packet: returns its length (0 = nothing pending), the packet type goes
 // to *type (may be NULL). Packets longer than max are truncated. SC64 only.
 u32  k64_usb_read(u8 *type, void *buf, u32 max);
+
+// Raw packets, as UNFLoader's cart library speaks them (no K64 frame): datatype + exact length,
+// what a PC tool that follows UNFLoader's protocol expects. k64/net.h uses datatype 0x27 for
+// NetLib. len 1..K64_USB_RAW_MAX; false if there is no cart or the host did not take the data.
+bool k64_usb_send(u8 datatype, const void *buf, u32 len);
+// Reads one pending host packet of any datatype: returns its length (0 = nothing pending),
+// datatype to *datatype (may be NULL). What does not fit in max is discarded. SC64 only.
+u32  k64_usb_recv(u8 *datatype, void *buf, u32 max);

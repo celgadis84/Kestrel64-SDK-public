@@ -28,6 +28,96 @@ _start:
     lui     $t0, 0x0100
     ctc1    $t0, $31
 
+#ifdef K64_REBOOT
+    /* ---- second pass through the IPL3 with the video off ----
+       A flashcart menu starts a ROM with the VI still running (older N64FlashcartMenu only blanks it): its H sync keeps
+       the RDRAM refresh going while the IPL3 resets the chips and calibrates their current, and now and then the calibration
+       comes out bad: the RDRAM stops answering and the VI repeats its last burst (vertical stripes, 64 bytes apart). So the first
+       pass stops everything, puts the RDRAM interface back in its power-on state and runs the IPL3 of the cartridge again.
+       The pass is marked in the word the IPL3 stores at 0x80000314 (s7, PIF version): bit 7. The code that runs while the
+       RDRAM is off lives in IMEM. */
+    lui     $t0, 0xA000
+    lw      $t1, 0x314($t0)
+    andi    $t2, $t1, 0x80
+    beqz    $t2, 7f
+    nop
+    andi    $t1, $t1, 0x7F                  # second pass: clear the mark and boot
+    b       8f
+    sw      $t1, 0x314($t0)
+7:
+    lw      $s3, 0x304($t0)                 # what the IPL3 takes from the IPL2: rom, tv, reset type, version
+    lw      $s4, 0x300($t0)
+    move    $s5, $zero                      # cold boot
+    ori     $s7, $t1, 0x80
+    li      $s6, 0x3F                       # CIC 6102 seed
+    lui     $t0, 0xA404
+    li      $t2, 0xAE                       # SP: halt, clear broke / interrupt / single step
+    sw      $t2, 0x10($t0)
+    lui     $t3, 0xA440                     # VI: control first, then every register (H sync above all)
+    li      $t1, 0
+1:  addu    $t2, $t3, $t1
+    sw      $zero, 0($t2)
+    addiu   $t1, $t1, 4
+    li      $t2, 0x38
+    bne     $t1, $t2, 1b
+    nop
+    li      $t2, 0x3FF                      # no vertical interrupt
+    sw      $t2, 0x0C($t3)
+    lui     $t3, 0xA450                     # AI off
+    sw      $zero, 0x00($t3)
+    sw      $zero, 0x04($t3)
+    lui     $t3, 0xA460                     # PI idle
+1:  lw      $t2, 0x10($t3)
+    andi    $t2, $t2, 3
+    bnez    $t2, 1b
+    nop
+    /* IPL3 of the cartridge -> DMEM 0x40.. ; stub -> IMEM */
+    lui     $t0, 0xB000
+    lui     $t1, 0xA400
+    li      $t2, 0x40
+1:  addu    $t3, $t0, $t2
+    lw      $at, 0($t3)
+    addu    $t3, $t1, $t2
+    sw      $at, 0($t3)
+    addiu   $t2, $t2, 4
+    li      $at, 0x1000
+    bne     $t2, $at, 1b
+    nop
+    lui     $t0, %hi(k64_reboot_stub)
+    addiu   $t0, $t0, %lo(k64_reboot_stub)
+    lui     $t1, 0xA400
+    ori     $t1, $t1, 0x1000
+    li      $t2, (k64_reboot_stub_end - k64_reboot_stub)
+1:  lw      $at, 0($t0)
+    sw      $at, 0($t1)
+    addiu   $t2, $t2, -4
+    addiu   $t0, $t0, 4
+    bnez    $t2, 1b
+    addiu   $t1, $t1, 4
+    lui     $t1, 0xA400
+    ori     $t1, $t1, 0x1000
+    jr      $t1
+    nop
+k64_reboot_stub:                            # runs in IMEM, uncached: no RDRAM access from here on
+    lui     $t0, 0xA470
+    sw      $zero, 0x10($t0)                # RI_REFRESH
+    sw      $zero, 0x0C($t0)                # RI_SELECT = 0: the IPL3 does the full init + calibration
+    li      $t2, 0x8000                     # ~1 ms for the chips to settle
+1:  bnez    $t2, 1b
+    addiu   $t2, $t2, -1
+    lui     $t1, 0xA400
+    ori     $sp, $t1, 0x1FF0
+    ori     $t3, $t1, 0x0040
+    ori     $ra, $t1, 0x1550
+    jr      $t3
+    nop
+k64_reboot_stub_end:
+8:
+#endif
+#ifdef K64_BOOTDIAG                      /* first instructions: before the waits on the RSP the menu left */
+    jal     k64_bootdiag
+    li      $a0, 0xF801
+#endif
     # ---- before touching RDRAM: halt an RSP the previous program (flashcart menu, soft reset) left running, so it
     # cannot DMA over the image being loaded, and blank the VI (it may still scan the old program's framebuffer, which
     # the load overwrites: garbage stripes on screen until our display init). k64_runtime_init quiesces the rest.
@@ -39,7 +129,12 @@ _start:
     bnez    $t2, 1b
     nop
     lui     $t0, 0xA440
-    sw      $zero, 0x00($t0)                # VI_CTRL = 0: blank
+    sw      $zero, 0x24($t0)                # VI_H_VIDEO = 0: no fetch, no picture. Not VI_CTRL = 0: the VI can hang when it
+                                            # is switched off in the middle of a frame (vi.c k64_display_init)
+#ifdef K64_BOOTDIAG                      /* whole screen in one colour per boot stage (k64_bootdiag, hardware hangs) */
+    jal     k64_bootdiag
+    li      $a0, 0xFBC1
+#endif
     # ---- load the part of the image beyond the 1 MiB boot copy (if any) -------------
     lui     $t0, %hi(__boot_copy_end)       # RAM address where the IPL3 copy stopped
     addiu   $t0, $t0, %lo(__boot_copy_end)
@@ -78,6 +173,10 @@ _start:
     bnez    $at, 1b
     nop
 2:
+#ifdef K64_BOOTDIAG                      /* whole screen in one colour per boot stage (k64_bootdiag, hardware hangs) */
+    jal     k64_bootdiag
+    li      $a0, 0xFFC1
+#endif
     # ---- clear BSS (8-byte aligned by the linker script) -----------------------------
     lui     $t0, %hi(__bss_start)
     addiu   $t0, $t0, %lo(__bss_start)
@@ -93,6 +192,10 @@ _start:
 2:
     jal     k64_runtime_init
     nop
+#ifdef K64_BOOTDIAG                      /* whole screen in one colour per boot stage (k64_bootdiag, hardware hangs) */
+    jal     k64_bootdiag
+    li      $a0, 0x07C1
+#endif
     lui     $t0, %hi(k64_logo_play)          # boot logo, when linked (k64_add_rom)
     addiu   $t0, $t0, %lo(k64_logo_play)
     beqz    $t0, 4f

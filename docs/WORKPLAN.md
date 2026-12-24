@@ -206,7 +206,7 @@ Order, one item at a time (shared build dir), each with a targeted test and its 
    D-cache is 8 KB), `k64_rsqrtf` (0x5F3759DF + one Newton step, < 0.18 %),
    `k64_vec3_normalize_fast`, `k64_saturatef` / `lerpf` / `smoothstepf` / `powif` /
    `f2u8_sat`, `k64_exp2f` / `log2f` / `powf`. Measure CPU work with the physical model
-   (`KESTREL_CPI=1.0`, `KESTREL_DCACHECOST=44`, `KESTREL_FPUCOST=block`... as in
+   (`KESTREL_CPI=1.0`, `KESTREL_CACHECOST=1`, `KESTREL_FPUCOST=block`... as in
    kestrel's validate.py `PHYS`): the default model charges neither cache misses nor FPU latency.
    **toon + wind kits — done (2026-10-24, demo 63):** `k64/fx/toon.h`: cel shading for free on
    the RSP — a 32x32 RGBA16 matcap (lit tone, cool shadow, optional mid band, highlight spot,

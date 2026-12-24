@@ -10,7 +10,7 @@ A toggles a flat 1-cycle copy).
 ## How it renders
 
 - RDP 2-cycle. Tile 0 = base CI4 (palette 0), tile 1 = lightmap page CI4 (palette 1).
-- Combiner: cycle 0 `TEXEL0 * TEXEL1`; cycle 1 `(COMB - 0) * ENV + COMB`. `ENV = 0xFF` gives x2
+- Combiner: cycle 0 `TEXEL0 * TEXEL1`; cycle 1 `(COMB - 0) * ENV + COMB`. `ENV = 0xFFFFFFFF` gives x2
   (overbright), `ENV = 0` gives x1. Set `lm_env` and call `k64_world_lm_apply()`.
 - Tile 1 uses a power-of-two scale (tile shift) of the base ST, plus a per-patch offset: every patch (one
   flat chart of a lightmap page) is preceded in the sublist by raw `SYNC_TILE` + `SET_TILE(tile 1)` +
@@ -88,6 +88,19 @@ The blob is K6W2; K6W1 files still load. `demos/110_lightmap/make_room.py` shows
 The `rdpframe.py` HW estimate is the same for both (9.12 ms, Z/edge model; it does not charge the
 second cycle per pixel). On real hardware 2-cycle textured pixels cost about twice the 1-cycle ones
 when fill bound. The 3D time here is bound by the CPU/RSP, not the RDP, and does not change.
+
+## Without palettes: `--lm-duo` (64x64 base textures)
+
+CI textures only get the lower 2 KB of TMEM, so the CI4 path leaves 32x32 for the base. `--lm-duo --lm-page 32x32` drops
+the palettes and uses the whole 4 KB: lightmap page RGBA16 32x32 at 0x000, base at 0x800 as I4 up to 64x64 with two
+tones per material (`lo + texel * (hi - lo)`, the main axis of the texture's colours), or RGBA16 32x32 when that is
+closer to the original (colourful textures, cutouts). Header flag `K64_WORLD_HDR_DUO`; `lo` / `hi` are the 16 bytes
+before the base texture blob. Combiner: cycle 0 `(PRIM - ENV) * TEXEL0 + ENV`, cycle 1 `COMB * lightmap`. The x2 of the
+light is baked: each material takes a gain of 1..2 in its tones and its patches' light the rest, so `lm_env` is unused.
+
+An indoor map (32 materials, 30 two-tone), 320x240: RDP 13.7 -> 14.4 ms, RSP 16.7 -> 16.9, RAM +159 KB, 43 -> 75 pages.
+
+A base texture resized to fit next to the page now rescales its vertices' ST (before, its pattern repeated twice as often).
 
 ## Notes for an atlas packer (GLB TEXCOORD_1)
 

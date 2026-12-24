@@ -2,6 +2,7 @@
 #include <k64/fx/flare.h>
 #include <k64/fx/glow.h>
 #include <k64/rdp.h>
+#include <k64/rdpmode.h>
 #include <k64/tex.h>
 
 static float sat(float v) { return v < 0.f ? 0.f : v > 1.f ? 1.f : v; }
@@ -58,10 +59,8 @@ void k64_flare_draw(const k64_flare_t *f, const k64_glow_t *g, float strength, i
   if (!f->on || f->vis <= 0.f) return;
   float s = sat(strength) * f->vis;
   if (s <= 0.01f) return;
-  k64_rdp_set_other_modes(K64_OM_BASE | K64_OM_CYCLE_1 | K64_OM_FORCE_BLEND | K64_OM_IMAGE_READ |
-                          K64_OM_SAMPLE_BILINEAR |
-                          K64_OM_BLEND(K64_BL_IN, K64_BL_A_IN, K64_BL_MEM, K64_BL_B_ONE, 0, 0, 0, 0));
-  k64_rdp_set_combine(K64_CC_TEX_PRIM);
+  k64_rdp_set_other_modes(K64_OM_1C_SCREEN | K64_OM_SAMPLE_BILINEAR);   // bounded: no wrap over a bright sky
+  k64_rdp_set_combine(K64_CC_SCREEN_PRIM);
   k64_rdp_load_tex(0, 0, &g->atlas, K64_TEX_CLAMP, K64_TEX_CLAMP);
   float cx = w * 0.5f, cy = h * 0.5f;
   float vx = cx - f->sx, vy = cy - f->sy;           // sun -> centre

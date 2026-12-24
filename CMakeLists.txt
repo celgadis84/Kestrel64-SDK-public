@@ -41,7 +41,7 @@ if(K64_GCC)
   if(CMAKE_HOST_WIN32)
     find_program(K64_WSL wsl.exe REQUIRED)
     # Env K64_WSL_DISTRO / K64_GCC_BIN set the defaults (a distro name, and the gcc path inside it).
-    set(_distro "Ubuntu")
+    set(_distro "Ubuntu_LTS")
     if(DEFINED ENV{K64_WSL_DISTRO})
       set(_distro "$ENV{K64_WSL_DISTRO}")
     endif()
@@ -51,6 +51,14 @@ if(K64_GCC)
     endif()
     set(K64_WSL_DISTRO "${_distro}" CACHE STRING "WSL distro holding the GCC toolchain and asset tools")
     set(K64_GCC_BIN "${_gcc}" CACHE STRING "GCC driver (path inside WSL; a bare name is looked up on the WSL PATH)")
+    # Configure-time check: a wrong distro used to show up only as dozens of "No such file or directory" compile errors.
+    execute_process(COMMAND "${K64_WSL}" -d "${K64_WSL_DISTRO}" -- sh -c "command -v '${K64_GCC_BIN}'"
+                    RESULT_VARIABLE _gcc_rc OUTPUT_QUIET ERROR_QUIET)
+    if(NOT _gcc_rc EQUAL 0)
+      message(FATAL_ERROR "K64_GCC: '${K64_GCC_BIN}' not found in the WSL distro '${K64_WSL_DISTRO}'. "
+                          "Pass -DK64_WSL_DISTRO=<distro with the toolchain> (see `wsl -l -v`) or set the env K64_WSL_DISTRO / K64_GCC_BIN; "
+                          "-DK64_GCC=OFF builds with clang instead.")
+    endif()
     set(_launch "${K64_PYTHON};${K64_SDK_DIR}/tools/gccwrap.py;${K64_GCC_BIN};${K64_WSL};${K64_WSL_DISTRO}")
   else()
     if(DEFINED ENV{K64_GCC_BIN})
@@ -65,7 +73,7 @@ endif()
 
 # ---- libk64 ------------------------------------------------------------------
 file(GLOB K64_LIB_SOURCES CONFIGURE_DEPENDS
-  src/hal/*.c src/rt/*.c src/gfx/*.c src/audio/*.c src/video/*.c src/cam/*.c src/col/*.c src/veh/*.c src/fx/*.c
+  src/hal/*.c src/rt/*.c src/rt/*.S src/gfx/*.c src/audio/*.c src/video/*.c src/cam/*.c src/col/*.c src/veh/*.c src/fx/*.c
   src/ctl/*.c src/phys/*.c src/game/*.c)
 # Flashcart SD (k64/sd.h): libcart cart drivers + FatFs, vendored as is (third_party/*/LICENSE*)
 set(K64_SD_SOURCES third_party/libcart/cart.c third_party/fatfs/ff.c third_party/fatfs/ffunicode.c)
@@ -143,13 +151,16 @@ foreach(u kvid ksdf ksdfr kpost k2d kulc kulw krc)
 endforeach()
 
 # ---- minimal C library (compat/libc) and the SDL layer (sdl/, docs/SDL.md) ----------------
-add_library(k64_libc STATIC ${CMAKE_CURRENT_SOURCE_DIR}/compat/libc/src/libc.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/compat/libc/src/math_inline.c)
-target_include_directories(k64_libc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/compat/libc/include)
-target_compile_options(k64_libc PRIVATE -std=gnu23 -Wno-unused-function -Wno-missing-field-initializers
-  -Wno-sign-compare -Wno-format)
-target_link_libraries(k64_libc PUBLIC k64)
-add_subdirectory(sdl)
+# Both need compat/libc, which is not in every release: without it they are skipped.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/compat/libc/src/libc.c)
+  add_library(k64_libc STATIC ${CMAKE_CURRENT_SOURCE_DIR}/compat/libc/src/libc.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/compat/libc/src/math_inline.c)
+  target_include_directories(k64_libc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/compat/libc/include)
+  target_compile_options(k64_libc PRIVATE -std=gnu23 -Wno-unused-function -Wno-missing-field-initializers
+    -Wno-sign-compare -Wno-format)
+  target_link_libraries(k64_libc PUBLIC k64)
+  add_subdirectory(sdl)
+endif()
 
 # ---- demos ---------------------------------------------------------------------
 option(K64_BUILD_DEMOS "Build the demo ROMs" ON)

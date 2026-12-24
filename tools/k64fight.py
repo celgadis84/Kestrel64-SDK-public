@@ -21,7 +21,7 @@ fighter.json (speeds in px per tick, boxes [x0, y0, x1, y1] in px from the feet,
                 "push_hit": 3.0, "push_block": 3.5, "launch": [1.6, 4.2], "meter_gain": 12, "meter_cost": 0,
                 "shot": "bolt", "sfx": 0, "frames": [FRAME, ...]} ] }
 
-  FRAME = {"s": "name", "d": ticks, "vx": 0, "vy": 0, "flags": ["invul", "rehit", "setvy", "nothrow", "knock"],
+  FRAME = {"s": "name", "d": ticks, "vx": 0, "vy": 0, "flags": ["invul", "rehit", "setvy", "nothrow", "knock", "nocancel"],
            "hurt": [BOX, ...], "hit": [BOX, ...], "push": 0 | 1 | 2, "ev": "shot" | "release" | n, "ox": 0, "oy": 0}
 
 Derived by the baker: startup / active / recovery (from the hit boxes; a projectile move's startup is its
@@ -44,7 +44,7 @@ KINDS = {'normal': 0, 'special': 1, 'super': 2, 'throw': 3}
 STANCE = {'stand': 1, 'crouch': 2, 'air': 4}
 BUTTONS = {'lp': 0x10, 'mp': 0x20, 'hp': 0x40, 'lk': 0x80, 'mk': 0x100, 'hk': 0x200}
 MFLAGS = {'low': 1, 'high': 2, 'knockdown': 4, 'launch': 8, 'negedge': 16, 'allbtn': 32, 'antiair': 64, 'track': 128}
-FFLAGS = {'invul': 1, 'rehit': 2, 'setvy': 4, 'nothrow': 8, 'knock': 16}
+FFLAGS = {'invul': 1, 'rehit': 2, 'setvy': 4, 'nothrow': 8, 'knock': 16, 'nocancel': 32}
 EVS = {'none': 0, 'shot': 1, 'release': 2}
 
 

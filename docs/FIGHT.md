@@ -82,7 +82,8 @@ The format is in the baker's docstring; in short:
   into on contact), launch vector, juggle cost, meter gain / cost, the projectile it fires and a free
   `sfx` id. The baker derives startup / active / recovery and the reach from the frames.
 - **Frames**: sprite, ticks, forward speed, flags (`invul`, `rehit` for multi-hit moves, `setvy` to
-  leave the ground, `nothrow`, `knock`: this hit knocks down), hurt and hit boxes, the push box used,
+  leave the ground, `nothrow`, `knock`: this hit knocks down, `nocancel`: the move cannot cancel while this
+  frame shows = the end of the cancel window; a move with no flagged frame cancels from contact to its end), hurt and hit boxes, the push box used,
   an event (`shot` fires the projectile, `release` ends a throw, a number is reported to the game)
   and the sprite offset `ox`, `oy`.
 - **Projectiles** (`shots`): sprites, speed, spawn point, box, life, hits.

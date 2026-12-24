@@ -170,6 +170,22 @@ rasterization cost per pixel depends only on the mode. What can be saved:
 Follow-ups (ROADMAP): FILL / no-Z geometry path in kgfx (demo 13 measured it); QUAD/planar gradient reuse and edge reuse in kgfx; CI8 COPY canvas
 test; voxel-terrain canvas demo; hardware run of 09.
 
+## Additive blend wraps: the bounded "screen" mode (flashes, sparks, halos, flares)
+
+The blender has no clamp: with FORCE_BLEND, `P*A + M*1` (`K64_BL_B_ONE`) is truncated to 8 bits, so a
+flash over a pixel that is already bright wraps and shows blue / purple / green blotches (seen in
+demo 102's muzzle flash over sky, 2026-12-16: channels 0x08 / 0x10 where the background was 0x20+).
+Effects now use `K64_OM_1C_SCREEN`: `P*A + M*(1-A)` with P = the effect colour and A = the texel
+intensity (I4 / I8 / IA: alpha = intensity) x the effect alpha (`K64_CC_SCREEN_PRIM / _SHADE /
+_ENV_PRIM`, `rdpmode.h`). Black is transparent, white is the full colour, never above 255, one cycle
+(same cost as the additive). The RGB is not multiplied by the intensity as well (it would come out
+dark). Changed public behaviour: the default `k64_glow_t` particle mode (`k64_glow_set_alpha(g,
+false)`), `k64_flare_draw`, and `K64_MAT_ADD` materials (light pools, ribbons; colour = SHADE and
+alpha = texel x shade when the texture is I / IA, colour x shade with the shade alpha when it is a
+colour texture). Two glows no longer sum: the second blends over the first. Still the exact
+wrapping sum (keep totals under 255): `k64_raster_additive` / `k64_light2d` (palette lights over a
+dark scene), `k64_2d_mode_additive` (2D sprites), and the emboss / shine layers (`docs/EMBOSS.md`).
+
 ## 2D sprites with transform (`k64/sprite.h`, demo 38)
 
 `k64_2d_blit(tex, &blit)` draws a texture or sub-rectangle (spritesheet frame, `k64_blit_frame`)

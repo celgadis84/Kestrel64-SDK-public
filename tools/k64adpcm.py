@@ -9,6 +9,7 @@
 # .k64a, big-endian: 'K6A1', rate, len, loop_start (0xFFFFFFFF = one-shot), nframes, npred,
 # codebook offset, frames offset, loop_state[8] (s16); codebook (npred x 16 s16) at 48,
 # frames after it (8-aligned).
+import array
 import os
 import struct
 import sys
@@ -121,6 +122,14 @@ def design_book_np(x, nframes, npred, iters=12):
 def design_book(x, nframes, npred, iters=12):
     """npred predictors by k-means over frames (assignment by open-loop prediction error,
     centroid = least-squares predictor of the cluster)."""
+    k = _load_kernel()
+    if k:
+        import ctypes
+        X = _ints(x, nframes * 16)
+        out = (ctypes.c_double * (npred * 2))()
+        if _design(X, nframes, npred, iters, int(nframes > BIG_BOOK), out):
+            raise MemoryError('k64adpcm_design')
+        return [book_entry(out[2 * i], out[2 * i + 1]) for i in range(npred)]
     if nframes > BIG_BOOK:
         try:
             return design_book_np(x, nframes, npred, iters)
@@ -242,6 +251,8 @@ def _load_kernel():
     lib = os.path.join(cache, 'k64adpcm_enc_%s%s' % (tag, '.dll' if os.name == 'nt' else '.so'))
     # a library built earlier is used even when no compiler is on PATH now
     cc = os.environ.get('CC') or shutil.which('cc') or shutil.which('gcc') or shutil.which('clang')
+    if not cc and os.path.exists('C:/msys64/clang64/bin/clang.exe'):
+        cc = 'C:/msys64/clang64/bin/clang.exe'
     if not cc and not os.path.exists(lib):
         return fail('no C compiler on PATH and no cached library in %s' % cache)
     try:
@@ -253,7 +264,7 @@ def _load_kernel():
             while fd is None:
                 try:
                     fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                except FileExistsError:
+                except (FileExistsError, PermissionError):      # Windows: a lock being deleted answers PermissionError
                     try:
                         if time.time() - os.path.getmtime(lock) > 60:      # stale lock of a killed process
                             os.remove(lock)
@@ -297,6 +308,12 @@ def _load_kernel():
         _decoder.argtypes = [ctypes.c_char_p, ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                              ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
                              ctypes.c_void_p]
+        global _vhuf
+        _vhuf = dll.k64vhuf_block
+        _vhuf.restype = ctypes.c_int
+        global _design
+        _design = dll.k64adpcm_design
+        _design.restype = ctypes.c_int
         _kernel = k
         global _beam
         _beam = dll.k64adpcm_encode_beam
@@ -353,6 +370,20 @@ def encode_frame_beam(x16, state, book, width):
 _beam = None
 
 
+def _ints(x, n):
+    """x[:n] as a C int32 array (through array: much faster than the ctypes constructor)."""
+    import ctypes
+    a = array.array('i', x[:n])
+    assert a.itemsize == 4 and len(a) == n
+    return (ctypes.c_int32 * n).from_buffer(a)
+
+
+def _buffers(x, nframes, book):
+    import ctypes
+    return (_ints(x, nframes * 16), _ints([v for p0, p1 in book for v in p0 + p1], len(book) * 16),
+            (ctypes.c_uint8 * nframes)(), (ctypes.c_int8 * (nframes * 16))(), (ctypes.c_int32 * (nframes * 8))())
+
+
 def encode_all(x, nframes, book, beam=0):
     """Encodes nframes frames of x -> (ctl bytes, nibbles: flat list of 16 per frame,
     states: flat list of 8 per frame, the decoder state before each frame). beam > 0: beam
@@ -360,13 +391,9 @@ def encode_all(x, nframes, book, beam=0):
     k = _load_kernel()
     if beam and k:
         import ctypes
-        X = (ctypes.c_int32 * (nframes * 16))(*x[:nframes * 16])
-        B = (ctypes.c_int32 * (len(book) * 16))(*[v for p0, p1 in book for v in p0 + p1])
-        C = (ctypes.c_uint8 * nframes)()
-        N = (ctypes.c_int8 * (nframes * 16))()
-        S = (ctypes.c_int32 * (nframes * 8))()
+        X, B, C, N, S = _buffers(x, nframes, book)
         _beam(X, nframes, B, len(book), beam, C, N, S)
-        return bytes(C), list(N), list(S)
+        return bytes(C), memoryview(N).cast('B').cast('b').tolist(), memoryview(S).cast('B').cast('i').tolist()
     if beam:
         ctl, nibs, states = bytearray(), [], []
         state = [0] * 8
@@ -379,13 +406,9 @@ def encode_all(x, nframes, book, beam=0):
         return bytes(ctl), nibs, states
     if k:
         import ctypes
-        X = (ctypes.c_int32 * (nframes * 16))(*x[:nframes * 16])
-        B = (ctypes.c_int32 * (len(book) * 16))(*[v for p0, p1 in book for v in p0 + p1])
-        C = (ctypes.c_uint8 * nframes)()
-        N = (ctypes.c_int8 * (nframes * 16))()
-        S = (ctypes.c_int32 * (nframes * 8))()
+        X, B, C, N, S = _buffers(x, nframes, book)
         k(X, nframes, B, len(book), C, N, S)
-        return bytes(C), list(N), list(S)
+        return bytes(C), memoryview(N).cast('B').cast('b').tolist(), memoryview(S).cast('B').cast('i').tolist()
     ctl, nibs, states = bytearray(), [], []
     state = [0] * 8
     for f in range(nframes):
@@ -399,12 +422,15 @@ def encode_all(x, nframes, book, beam=0):
 
 def pack_frames(ctls, nibs):
     """9-byte frames: control byte, then 16 nibbles (even sample high)."""
-    frames = bytearray()
-    for f, c in enumerate(ctls):
-        frames.append(c)
-        n = nibs[f * 16:f * 16 + 16]
-        for j in range(0, 16, 2):
-            frames.append((n[j] & 15) << 4 | (n[j + 1] & 15))
+    nf = len(ctls)
+    b = array.array('b', nibs[:nf * 16]).tobytes()
+    hi = b[0::2].translate(bytes((v << 4) & 0xF0 for v in range(256)))
+    lo = b[1::2].translate(bytes(v & 15 for v in range(256)))
+    pairs = (int.from_bytes(hi, 'big') | int.from_bytes(lo, 'big')).to_bytes(nf * 8, 'big')
+    frames = bytearray(nf * 9)
+    frames[0::9] = ctls
+    for j in range(8):
+        frames[1 + j::9] = pairs[j::8]
     return frames
 
 

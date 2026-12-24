@@ -21,13 +21,18 @@ void k64_world_matmode_default(k64_model_matmode_t *d) {
   d->cull = K64_KGFX_CULL_BACK;
 }
 
+// Material i is drawn in two cycles with the lightmap: a CI4 base, or any base of a --lm-duo world.
+static bool lm_mat(const k64_world_t *w, u32 i, const k64_tex_t *t) {
+  return (w->mats[i].flags & K64_WORLD_MAT_LIGHTMAP) && w->lmh && (t->tlut_count == 16 || (w->hdr->flags & K64_WORLD_HDR_DUO));
+}
+
 u32 k64_world_mat_build(const k64_world_t *w, u32 i, const k64_tex_t *t, u64 *c) {
   const k64_model_matmode_t *md = &w->mode;
   u32 n = 0;
   u64 om = md->om, cc = md->cc_flat;
   // the texture load starts with its own SYNC_PIPE; a flat material needs one for its modes
   if (!t->pixels) c[n++] = k64_rdpc_sync_pipe();
-  else if ((w->mats[i].flags & K64_WORLD_MAT_LIGHTMAP) && w->lmh && t->tlut_count == 16) {
+  else if (lm_mat(w, i, t)) {
     // lightmapped: base on tile 0 (palette 0), lightmap page on tile 1 (palette 1), two cycles:
     // TEXEL0 * TEXEL1, then * (1 + ENV): ENV = 0xFF overbrights x2
     u32 wrap = (w->mats[i].flags & K64_MODEL_MAT_WRAP) ? K64_TEX_WRAP : K64_TEX_CLAMP;
@@ -37,7 +42,16 @@ u32 k64_world_mat_build(const k64_world_t *w, u32 i, const k64_tex_t *t, u64 *c)
     om = ((w->mats[i].flags & K64_WORLD_MAT_XLU) ? w->xlu_om : w->lm_om) | k64_tex_tlut_mode(t);
     cc = K64_CC(CC_TEX0,CC_ZERO,CC_TEX1,CC_D_ZERO, CA_TEX0,CA_ZERO,CA_ONE,CA_ZERO,
                 CC_COMB,CC_ZERO,CC_ENV,CC_COMB,    CA_ZERO,CA_ZERO,CA_ZERO,CA_COMB);
-    c[n++] = k64_rdpc_env_color(w->lm_env);
+    if (w->hdr->flags & K64_WORLD_HDR_DUO) {
+      // two tones: lo + base * (hi - lo), then * lightmap. In the second cycle the RDP's TEXEL0 input is tile 1 (and
+      // TEXEL1 the next pixel's tile 0), hence CC_TEX0 for the page there. lo, hi: 16 bytes before the texture blob (32-byte header)
+      const u32 *d = (const u32 *)((const u8 *)w->tex[i].pixels - 48);
+      c[n++] = k64_rdpc_prim_color(d[1], 0, 0);
+      c[n++] = k64_rdpc_env_color(d[0]);
+      u32 ca = t->flags & K64_TEX_ALPHA ? CA_TEX0 : CA_ONE;
+      cc = K64_CC(CC_PRIM,CC_ENV,CC_TEX0,CC_ENV,     CA_ZERO,CA_ZERO,CA_ZERO,ca,
+                  CC_COMB,CC_ZERO,CC_TEX0,CC_D_ZERO, CA_ZERO,CA_ZERO,CA_ZERO,CA_COMB);
+    } else c[n++] = k64_rdpc_env_color(w->lm_env);
     if (t->flags & K64_TEX_ALPHA) { om |= K64_OM_ALPHA_COMPARE; c[n++] = k64_rdpc_blend_color(0x80); }
   } else {
     u32 wrap = (w->mats[i].flags & K64_MODEL_MAT_WRAP) ? K64_TEX_WRAP : K64_TEX_CLAMP;
@@ -71,7 +85,7 @@ void k64_world_set_matmode(k64_world_t *w, const k64_model_matmode_t *mode) {
     // level blocks of a lightmapped material with a chain (levels >= 1; level 0 is the block above)
     const k64_tex_t *t = &w->tex[i];
     w->nlv[i] = 1;
-    if (t->pixels && (w->mats[i].flags & K64_WORLD_MAT_LIGHTMAP) && w->lmh && t->tlut_count == 16 && k64_tex_levels(t) > 1) {
+    if (t->pixels && lm_mat(w, i, t) && k64_tex_levels(t) > 1) {
       u32 nl = k64_tex_levels(t) < LV_MAX ? k64_tex_levels(t) : LV_MAX;
       u32 wrap = (w->mats[i].flags & K64_MODEL_MAT_WRAP) ? K64_TEX_WRAP : K64_TEX_CLAMP;
       for (u32 l = 1; l < nl; l++) {
@@ -107,9 +121,10 @@ void k64_world_free(k64_world_t *w) {
   k64_free(w->lmp); k64_free(w->lm_blk); k64_free(w->lm_n);
   k64_free(w->lod); k64_free(w->lv_rdp); k64_free(w->nlv); w->lod = 0; w->lv_rdp = 0; w->nlv = 0;
   w->lmp = 0; w->lm_blk = 0; w->lm_n = 0;
-  for (int q = 0; q < 4; q++) { k64_free(w->mtx[q]); w->mtx[q] = 0; } k64_free(w->vis);
+  for (int q = 0; q < 8; q++) { k64_free(w->mtx[q]); w->mtx[q] = 0; } k64_free(w->vis);
   k64_free(w->smask); w->smask = 0; w->dbox = 0; w->dnorm = 0;
   k64_free(w->dsel); w->dsel = 0;
+  k64_free(w->mkey); w->mkey = 0;
   k64_free(w->spl); w->spl = 0;
   w->tex = 0; w->rdp = 0; w->rdp_n = 0; w->rdp_at = 0; w->at_n = 0; w->vis = 0;
 }
@@ -153,6 +168,8 @@ static bool world_setup(k64_world_t *w, const k64_world_hdr_t *h, u8 *b) {
   w->rdp_at = k64_memalign(4, h->nmats * sizeof(u64 *));
   w->at_n = k64_memalign(4, h->nmats * sizeof(u32));
   w->mtx[0] = k64_memalign(16, h->nsectors * sizeof(k64_mtxfx_t));
+  for (int q = 4; q < 8; q++) w->mtx[q] = 0;
+  w->nsets = 4;
   for (int q = 1; q < 4; q++) w->mtx[q] = k64_memalign(16, h->nsectors * sizeof(k64_mtxfx_t));
   w->vis = k64_memalign(4, h->nsectors);
   w->smask = k64_memalign(4, h->nsectors);
@@ -411,7 +428,7 @@ u32 k64_world_prefetch(k64_world_t *w, u32 max_draws) {
 }
 
 // Frees cached draws, oldest first by the view that last drew them, until at least `want` bytes (~0u: all) are freed.
-// Never those of the last 4 views (lists in flight read them) nor those with reads in flight. Two scans: the bytes per
+// Never those of the last nsets views (lists in flight read them) nor those with reads in flight. Two scans: the bytes per
 // age class, then the frees from the class that reaches `want`. False if nothing could go.
 static bool stream_evict(k64_world_t *w, u32 want) {
   struct k64_world_stream *s = w->st;
@@ -422,14 +439,14 @@ static bool stream_evict(k64_world_t *w, u32 want) {
   for (u32 j = 0; j < h->ndraws; j++) {
     if (!s->su[j].slot || s->busy[j]) continue;
     u32 age = vf - s->su[j].used;
-    if (age < 4 || s->su[j].used > vf) continue;
+    if (age < w->nsets || s->su[j].used > vf) continue;
     u32 c = age >= 256 ? 6 : 31 - __builtin_clz(age) - 2;
     bytes[c] += ((s->clen[j] + 15) & ~15u) + ((u32)s->vlen[j] << 4);
   }
   u32 got = 0, cls = 7;
   while (cls > 0 && got < want) got += bytes[--cls];
   if (!got) return false;
-  const u32 min_age = 4u << cls;
+  const u32 min_age = 4u << cls > w->nsets ? 4u << cls : w->nsets;
   for (u32 j = 0; j < h->ndraws; j++)
     if (s->su[j].slot && !s->busy[j] && s->su[j].used <= vf && vf - s->su[j].used >= min_age) { k64_heap_free(&s->heap, s->su[j].slot); s->su[j].slot = 0; }
   return true;
@@ -464,6 +481,15 @@ static u32 eye_sector(const k64_world_t *w, k64_vec3_t eye) {
   return w->grid[z * h->grid_w + x];
 }
 
+bool k64_world_views(k64_world_t *w, u32 per_frame) {
+  const u32 want = per_frame * 2 < 4 ? 4 : per_frame * 2 > 8 ? 8 : per_frame * 2;
+  for (u32 q = 4; q < want; q++)
+    if (!w->mtx[q] && !(w->mtx[q] = k64_memalign(16, w->hdr->nsectors * sizeof(k64_mtxfx_t)))) return false;
+  w->nsets = want;
+  w->cur = 0;
+  return true;
+}
+
 void k64_world_view(k64_world_t *w, const k64_mat4_t *vp, k64_vec3_t eye) {
   k64_world_view_at(w, vp, eye, eye_sector(w, eye));
 }
@@ -479,7 +505,7 @@ static bool any_nonfinite(const float *f, u32 n) {
 
 void k64_world_view_at(k64_world_t *w, const k64_mat4_t *vp, k64_vec3_t eye, u32 cs) {
   const k64_world_hdr_t *h = w->hdr;
-  w->cur = (w->cur + 1) & 3;
+  if (++w->cur >= w->nsets) w->cur = 0;
   w->vframe++;
   k64_mtxfx_t *mtx = w->mtx[w->cur];
   // No camera yet (zero fov, eye == at, a matrix never filled in): nothing is visible, and the
@@ -666,6 +692,51 @@ static int draw_skip(k64_world_t *w, u32 i, u32 si, u32 cull) {
   return e > pmax + mg ? 2 : 0;            // frontface culling: all front facing
 }
 
+// Order of the opaque materials for sort_near: insertion sort by the keys of the last draw (almost sorted already, so
+// about one compare per material). NULL: file order.
+static const u16 *near_order(k64_world_t *w) {
+  const u32 n = w->hdr->nmats;
+  if (!w->sort_near) return 0;
+  if (!w->mkey) {
+    if (!(w->mkey = k64_malloc(n * (sizeof(float) + sizeof(u16))))) return 0;
+    u16 *o = (u16 *)(w->mkey + n);
+    for (u32 i = 0; i < n; i++) { w->mkey[i] = 0.f; o[i] = (u16)i; }
+  }
+  u16 *o = (u16 *)(w->mkey + n);
+  for (u32 i = 1; i < n; i++) {
+    const u16 m = o[i];
+    const float k = w->mkey[m];
+    u32 j = i;
+    for (; j && w->mkey[o[j - 1]] > k; j--) o[j] = o[j - 1];
+    o[j] = m;
+  }
+  return o;
+}
+
+// Adds draw di to its material's sums: a[0] its size on screen (box area / squared distance from the eye to the box
+// centre; its sector's centre and no area without boxes), a[1] that times the distance.
+static void draw_near(const k64_world_t *w, u32 di, u32 sec, float a[2]) {
+  float x, y, z, s = 1.f;
+  if (w->dbox) {
+    const k64_world_dbox_t *b = &w->dbox[di];
+    const float *E = w->spl + sec * 28 + 24;
+    const float u = (float)(b->hi[0] - b->lo[0]), v = (float)(b->hi[1] - b->lo[1]), t = (float)(b->hi[2] - b->lo[2]);
+    s += u * v + v * t + t * u;
+    x = E[0] - 0.5f * (float)(b->lo[0] + b->hi[0]); y = E[1] - 0.5f * (float)(b->lo[1] + b->hi[1]); z = E[2] - 0.5f * (float)(b->lo[2] + b->hi[2]);
+  } else {
+    const k64_world_sector_t *c = &w->sectors[sec];
+    x = w->eye.x - 0.5f * (c->lo[0] + c->hi[0]); y = w->eye.y - 0.5f * (c->lo[1] + c->hi[1]); z = w->eye.z - 0.5f * (c->lo[2] + c->hi[2]);
+  }
+  // 1/sqrt(d2) by the exponent trick + one Newton step (~0.2 % off): a sort key, no div.s + sqrt.s per drawn draw
+  // (~60 FPU cycles each, a tenth of k64_world_draw)
+  const float d2 = x * x + y * y + z * z + 1.f;
+  union { float f; u32 i; } u = { d2 };
+  u.i = 0x5F3759DFu - (u.i >> 1);
+  const float r = u.f * (1.5f - 0.5f * d2 * u.f * u.f), sr = s * r;
+  a[0] += sr * r;                         // s / d2
+  a[1] += sr;                             // s / d2 * sqrt(d2)
+}
+
 void k64_world_draw(k64_world_t *w, k64_kgfx_list_t *l) {
   const k64_world_hdr_t *h = w->hdr;
   const k64_mtxfx_t *mtx = w->mtx[w->cur];
@@ -685,8 +756,10 @@ void k64_world_draw(k64_world_t *w, k64_kgfx_list_t *l) {
   if (!w->dsel) w->dsel = k64_malloc(h->ndraws * sizeof(u16));
   u16 *sel = w->dsel;
   if (!sel) return;
+  const u16 *near = near_order(w);
   for (u32 pi = 0; pi < 2 * nord; pi++) {
     u32 j = pi < nord ? pi : pi - nord, i = j < w->nbase ? w->base[j] : j - w->nbase;
+    if (near && pi < nord && j >= w->nbase) i = near[i];
     if (dl && dl->seg[i + 1] == dl->seg[i]) continue;   // none of its draws in the eye sector's row: not even its record
     if (j >= w->nbase) {
       bool base = false;
@@ -706,6 +779,10 @@ void k64_world_draw(k64_world_t *w, k64_kgfx_list_t *l) {
     const u32 *dq = dl ? dl->idx + dl->seg[i] : 0;
     const u32 nq = dl ? (u32)(dl->seg[i + 1] - dl->seg[i]) : mt->ndraws;
     u32 ns = 0, lvmask = 0;
+    float ns2[2] = { 0.f, 0.f };
+    // the sort key of a material moves slowly with the eye: each one is refreshed one view in four (in turn), not every view
+    // (draw_near was a seventh of this function)
+    const bool key = near && ((w->vframe + i) & 3) == 0;
     for (u32 k = 0; k < nq; k++) {
       u32 di, sec;
       if (dq) { di = dq[k] & 0xFFFF; sec = dq[k] >> 16; }
@@ -733,7 +810,9 @@ void k64_world_draw(k64_world_t *w, k64_kgfx_list_t *l) {
       sel[ns] = (u16)(di | lv << 14);
       lvmask |= 1u << lv;
       ns++;
+      if (key) draw_near(w, di, sec, ns2);
     }
+    if (key && ns) w->mkey[i] = ns2[1] / ns2[0];   // mean distance weighted by size on screen
     for (u32 lvl = 0; lvl < nl && lvmask; lvl++) {
       if (!(lvmask & (1u << lvl))) continue;
       bool open = false;

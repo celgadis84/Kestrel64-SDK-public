@@ -37,13 +37,16 @@ void k64_mat_init(k64_mat_t *m, const k64_tex_t *tex, u32 flags) {
     cc = fog ? K64_CC_FOG_SHADE : K64_CC_SHADE;
   }
   if (xlu) {
-    // 1-cycle colour and alpha = texture x shade; FORCE_BLEND skips the blender's divide by
-    // (A + B), so ADD is a true pixel * alpha + memory (clamped).
-    om = K64_OM_BASE | K64_OM_CYCLE_1 | K64_OM_FORCE_BLEND | K64_OM_IMAGE_READ |
-         ((flags & K64_MAT_ADD) ? K64_OM_BLEND(K64_BL_IN, K64_BL_A_IN, K64_BL_MEM, K64_BL_B_ONE, 0, 0, 0, 0)
-                                : K64_OM_BLEND(K64_BL_IN, K64_BL_A_IN, K64_BL_MEM, K64_BL_B_1MA, 0, 0, 0, 0));
+    // 1-cycle XLU: PIXEL x alpha + MEMORY x (1 - alpha), which cannot wrap. XLU: colour and alpha =
+    // texture x shade. ADD ("screen"): colour = SHADE, alpha = texel intensity x shade alpha when the
+    // texture is I / IA (or an IA palette): black is transparent, white = full shade colour; a colour
+    // texture or none keeps its colour x shade with the shade alpha (alpha blend). Never above 255.
+    om = K64_OM_1C_SCREEN;
     if (tex) om |= K64_OM_PERSP_TEX | ((flags & K64_MAT_POINT) ? 0 : K64_OM_SAMPLE_BILINEAR) | k64_tex_tlut_mode(tex);
     cc = tex ? K64_CC_TEX_SHADE : K64_CC_SHADE;
+    if ((flags & K64_MAT_ADD) && tex &&
+        (tex->fmt == K64_FMT_I || tex->fmt == K64_FMT_IA || (tex->fmt == K64_FMT_CI && (tex->flags & K64_TEX_TLUT_IA))))
+      cc = K64_CC_SCREEN_SHADE;
   }
   if (flags & K64_MAT_CUTOUT) {
     om |= K64_OM_ALPHA_COMPARE;                 // against the blend colour's alpha

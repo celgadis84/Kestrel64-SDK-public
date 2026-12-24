@@ -1,3 +1,6 @@
+.ifdef SCRTRI
+    .include "kgfx/scrtri.S"
+.else
 // ---- particles --------------------------------------------------------------------------------
 // PARTICLES: w1 = RDRAM address (8-aligned) of a block: 32-byte header, then count x 16-byte
 // particles (k64_particles_t, include/k64/kgfx.h; docs/PARTICLES.md).
@@ -341,7 +344,13 @@ part_room:
 part_end:
     lw      cmdptr, LIGHTTMP + 0($zero)
     lw      cmdcur, LIGHTTMP + 4($zero)
+.ifdef CMD2
+    addiu   cmdend, cmdcur, -1          // the end of the half holding the command (cmdcur past it)
+    ori     cmdend, cmdend, CMD_HALF - 1
+    addiu   cmdend, cmdend, 1
+.else
     li      cmdend, CMDBUF + CMDBUF_SIZE
+.endif
     sh      prects, PARTCOUNT($zero)
     j       cmd_next
     li      mtxdirty, 0                 // matrix loaded
@@ -371,3 +380,4 @@ part_end:
     .balign 8
 OVL_PART_END:
     .text
+.endif

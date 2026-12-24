@@ -528,7 +528,7 @@ typedef struct {
 } corners_t;
 
 static void box_tri(const k64_b3body_t *b, const corners_t *cs, float margin, k64_vec3_t ta, k64_vec3_t tb, k64_vec3_t tc,
-                    k64_vec3_t tn, u32 tid, cand_t *L, int *cnt) {
+                    k64_vec3_t tn, u32 tid, bool edges, cand_t *L, int *cnt) {
   // corner distances to the plane first: the prism test (edge normals) only when some corner is in range
   float pd[8], toff = k64_vec3_dot(ta, tn);
   u32 near = 0;
@@ -577,6 +577,46 @@ static void box_tri(const k64_b3body_t *b, const corners_t *cs, float margin, k6
     if (k64_vec3_dot(n, tn) < 0.3f) continue;
     cand_add(L, cnt, n, tv[v], best, 0x100000u | (tid << 2) | (u32)v, true, 0);
   }
+  if (!edges) return;
+  // box edge vs triangle edge (w->mesh_edges): a mesh ridge that slices a box face or edge without a corner / vertex inside the other
+  // shape. Only box edges that straddle (or touch) the triangle's plane are tested; the closest points of the two segments must both be
+  // inside the segments (the ends are the corner / vertex cases above) and the contact normal (box edge x triangle edge, on the
+  // box's side of the plane, not the face normal: faces are covered above) must lean 0.05 .. 0.95 against the face (steeper than 18 deg off the face normal is not a face contact).
+  const k64_vec3_t te[3][2] = { { ta, tb }, { tb, tc }, { tc, ta } };
+  for (int a = 0; a < 3; a++) {
+    int a1 = a == 2 ? 0 : a + 1, a2 = a == 0 ? 2 : a - 1;
+    for (int q = 0; q < 4; q++) {
+      int k0 = (q & 1 ? 1 << a1 : 0) | (q & 2 ? 1 << a2 : 0), k1 = k0 | (1 << a);
+      float d0 = pd[k0], d1 = pd[k1];
+      if ((d0 > margin && d1 > margin) || (d0 < -margin && d1 < -margin)) continue;   // the edge does not cross the plane
+      if (d0 >= -margin && d0 <= margin && d1 >= -margin && d1 <= margin) continue;   // lies in the plane: its normal would be the face normal
+      k64_vec3_t ec = k64_vec3_scale(k64_vec3_add(cs->cp[k0], cs->cp[k1]), 0.5f);
+      for (int t = 0; t < 3; t++) {
+        k64_vec3_t ev = k64_vec3_sub(te[t][1], te[t][0]);
+        float el = k64_sqrtf(k64_vec3_dot(ev, ev));
+        if (el < 1e-4f) continue;
+        k64_vec3_t eu = k64_vec3_scale(ev, 1.f / el), tcn = k64_vec3_scale(k64_vec3_add(te[t][0], te[t][1]), 0.5f);
+        k64_vec3_t n = k64_vec3_cross(b->ax[a], eu);
+        float nl2 = k64_vec3_dot(n, n);
+        if (nl2 < 1e-4f) continue;                     // parallel edges: the faces / corners handle them
+        n = k64_vec3_scale(n, k64_rsqrtf(nl2));
+        float dn = k64_vec3_dot(n, tn);
+        if (dn < 0.f) n = neg(n), dn = -dn;
+        if (dn < 0.05f || dn > 0.95f) continue;
+        if (k64_vec3_dot(k64_vec3_sub(b->p, tcn), tn) <= 0.f) continue;   // the box centre is behind the triangle (one-sided)
+        k64_vec3_t p1, p2;
+        seg_seg(ec, b->ax[a], (&b->half.x)[a], tcn, eu, el * 0.5f, &p1, &p2);
+        if (k64_fabsf(k64_vec3_dot(k64_vec3_sub(p1, ec), b->ax[a])) > (&b->half.x)[a] - 0.01f ||
+            k64_fabsf(k64_vec3_dot(k64_vec3_sub(p2, tcn), eu)) > el * 0.5f - 0.01f)
+          continue;                                    // an end point: corner / vertex case
+        float sep = k64_vec3_dot(k64_vec3_sub(p1, p2), n);
+        if (sep > margin || sep < -0.25f) continue;
+        if (k64_vec3_dot(k64_vec3_sub(b->p, p2), n) <= 0.f) continue;   // the box is on the other side
+        k64_vec3_t pos = k64_vec3_scale(k64_vec3_add(p1, p2), 0.5f);
+        cand_add(L, cnt, n, pos, -sep, 0x800000u | (((tid * 3u + (u32)t) * 12u + (u32)(a * 4 + q)) & 0x3FFFFFu), true, 1);
+      }
+    }
+  }
 }
 
 static void surface(k64_b3world_t *w, u16 ib, k64_colmesh_t *m, const k64_colkin_t *kin, u32 tag) {
@@ -623,7 +663,28 @@ static void surface(k64_b3world_t *w, u16 ib, k64_colmesh_t *m, const k64_colkin
     if (b->shape == K64_B3_SPHERE) sphere_tri(b->p, b->radius, w->margin, va, vb, vc, tn, t, false, L, &cnt);
     else if (b->shape == K64_B3_CAPSULE) {
       for (int k = 0; k < ns; k++) sphere_tri(sp[k], b->radius, w->margin, va, vb, vc, tn, (t & 0x3FFFu) | ((u32)k << 14), true, L, &cnt);
-    } else box_tri(b, &cs, w->margin, va, vb, vc, tn, t, L, &cnt);
+      // A ridge / edge thinner than the sample spacing can slip between two spheres: add the point of the segment closest to the
+      // triangle's edges as one more sample (id sample 4). Triangles whose plane is farther than the radius from the whole segment
+      // (both ends in front) are skipped, as are those entirely behind it.
+      float d0 = k64_vec3_dot(k64_vec3_sub(sp[0], va), tn), d1 = k64_vec3_dot(k64_vec3_sub(sp[ns - 1], va), tn);
+      float lim = b->radius + w->margin;
+      if (ns > 2 && (d0 < lim || d1 < lim) && (d0 >= 0.f || d1 >= 0.f)) {
+        const k64_vec3_t tv[3] = { va, vb, vc };
+        float best = 1e30f;
+        k64_vec3_t bp = sp[0];
+        for (int e = 0; e < 3; e++) {
+          k64_vec3_t ea = tv[e], eb = tv[e == 2 ? 0 : e + 1], ed = k64_vec3_sub(eb, ea);
+          float el = k64_vec3_len(ed);
+          if (el < 1e-5f) continue;
+          ed = k64_vec3_scale(ed, 1.f / el);
+          k64_vec3_t p1, p2;
+          seg_seg(b->p, b->ax[1], b->half.y, madd(ea, ed, el * 0.5f), ed, el * 0.5f, &p1, &p2);
+          float dd = dist2(p1, p2);
+          if (dd < best) best = dd, bp = p1;
+        }
+        if (best < lim * lim) sphere_tri(bp, b->radius, w->margin, va, vb, vc, tn, (t & 0x3FFFu) | (4u << 14), true, L, &cnt);
+      }
+    } else box_tri(b, &cs, w->margin, va, vb, vc, tn, t, w->mesh_edges != 0, L, &cnt);
   }
   if (b->shape != K64_B3_BOX) {
     // Seams: a sphere over the diagonal of a quad touches the edge of one triangle (normal leaning over the seam, e.g. (.36 .86 .36)) and
@@ -633,10 +694,10 @@ static void surface(k64_b3world_t *w, u16 ib, k64_colmesh_t *m, const k64_colkin
     for (int i = 0; i < cnt; i++) {
       bool drop = false;
       if (L[i].edge) {
-        u32 si = b->shape == K64_B3_CAPSULE ? (L[i].id >> 14) & 3u : 0u;
+        u32 si = b->shape == K64_B3_CAPSULE ? (L[i].id >> 14) & 7u : 0u;
         for (int j = 0; j < cnt && !drop; j++)
           drop = !L[j].edge && L[j].depth >= L[i].depth &&
-                 (b->shape == K64_B3_CAPSULE ? ((L[j].id >> 14) & 3u) == si : true);
+                 (b->shape == K64_B3_CAPSULE ? (si == 4u || ((L[j].id >> 14) & 7u) == si) : true);
       }
       if (!drop) L[keep++] = L[i];
     }
@@ -647,7 +708,7 @@ static void surface(k64_b3world_t *w, u16 ib, k64_colmesh_t *m, const k64_colkin
     k64_vec3_t sv;
     if (kin) sv = kin_vel(kin, L[i].pos, inv_dt);
     u32 id = b->shape == K64_B3_SPHERE ? (L[i].id | (tag << 24)) : (L[i].id | (tag << 24));
-    if (b->shape != K64_B3_BOX) id = (L[i].id & 0xFFFFu) | (tag << 24);    // sphere: one point per triangle id
+    if (b->shape != K64_B3_BOX) id = (L[i].id & 0x1FFFFu) | (tag << 24);    // sphere: one point per triangle id
     if (!k64_b3_emit(w, K64_B3_STATIC, ib, L[i].n, L[i].pos, L[i].depth, id, kin ? &sv : NULL)) break;
   }
 }

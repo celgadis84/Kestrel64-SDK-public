@@ -6,6 +6,7 @@
 // stores to a data unit mapped read-only because it still equals its ROM bytes (ExcCode 1,
 // TLB modification: the unit turns dirty). k64_exception_entry jumps to k64_vm_refill /
 // k64_vm_mod when this file is linked.
+#include <k64/pack.h>
 #include <k64/vm.h>
 #include <k64/cpu.h>
 #include <k64/debug.h>
@@ -31,8 +32,15 @@ u64 k64_vm_frame[24] K64_ALIGN(16);
 u64 k64_vm_stack[1024] K64_ALIGN(16);   // 8 KiB: fill / grow hooks may print
 
 static u32 *owner;            // frame -> unit (NONE = free)
-static u32 pool_phys, nframes, hand, rom_cart, rom_len;
+static u32 *fphys;            // frame -> physical address (k64_vm_add: not contiguous)
+static u16 *hits;             // per unit: copies from ROM since k64_vm_keep_reset
+static u8 *keep;              // per unit: not replaced (k64_vm_keep_hot)
+static u32 nframes, hand, rom_cart, rom_len;
 static k64_vm_stats_t stats;
+// Code unit: UNIT (a TLB pair, one frame run) or, after k64_vm_code_4k, one 4 KiB page. Then the
+// table is per page and a TLB entry may have one valid half (the refill writes both from the table).
+u32 k64_vm_code4k;                 // read by the fast path and crash.c
+static u32 cunit = UNIT;
 
 // Data region (writable, demand-filled, evicted to the swap once k64_vm_data_swap is on):
 // same table format, read by the assembly fast path after the code range check misses.
@@ -66,6 +74,7 @@ static void tlb_drop(u32 va) {
 }
 
 void k64_vm_refill(void);   // the assembly fast path below
+void k64_vm_refill4(void);  // the same with 4 KiB code units
 
 static void tlb_reset(void) {
   K64_C0_WRITE(5, 0);   // PageMask: 4 KiB
@@ -74,7 +83,7 @@ static void tlb_reset(void) {
   // The TLB refill vector (0x80000000, taken with EXL clear) only ever sees TLB misses: jump
   // straight to the fast path instead of the general entry's ExcCode dispatch (~20
   // instructions and a second jump on every refill). Misses with EXL set still go there.
-  u32 a = (u32)k64_vm_refill, *v = (u32 *)0x80000000u;
+  u32 a = k64_vm_code4k ? (u32)k64_vm_refill4 : (u32)k64_vm_refill, *v = (u32 *)0x80000000u;
   v[0] = 0x3C1A0000u | ((a + 0x8000u) >> 16);   // lui   $k0, %hi(k64_vm_refill)
   v[1] = 0x275A0000u | (a & 0xFFFFu);            // addiu $k0, $k0, %lo(k64_vm_refill)
   v[2] = 0x03400008u;                            // jr    $k0
@@ -95,6 +104,16 @@ static void tlb_reset(void) {
 #define SWAP_ZERO 1u
 #define SWAP_RAW  2u
 #define SWAP_ROM(sw) ((sw) > SWAP_ZERO && (sw) < 0x80000000u)
+// Inside SWAP_ROM (same clean / drop rules): PACK_FIRST + i = block i of the LZ4 range
+// (k64_vm_data_map_lz4), no PI address is that low.
+#define PACK_FIRST 16u
+#define PACK_END   0x10000000u
+static const u32 *pack_tab;               // (offset, size) pairs
+static u32 pack_cart;
+static u8 *pack_buf;                      // one unit from the heap, allocated by the first map
+static const u32 *pack_xtab;              // second range XORed over the first (k64_vm_data_map_lz4_xor), or null
+static u32 pack_xcart;
+static u8 *pack_xbuf;                     // its unit unpacked, allocated by the first such map
 static u32 *vmd_swap;
 static u8 *vmd_pin;                       // per unit: pin count (k64_vm_data_pin)
 static u32 vmd_owner[VMD_MAX_FRAMES];     // frame -> unit
@@ -199,6 +218,8 @@ static u32 frame_phys(u32 f) {
 }
 
 static u8 lz_buf[UNIT];
+u32 g_packT, g_packN, g_faultT, g_faultN, g_dropT, g_fillN;   // TEMP spike
+static inline u32 tnow(void) { u32 v; __asm__ volatile("mfc0 %0,$9" : "=r"(v)); return v; }
 
 // Swap slabs: packed units live in pool frames, not in the heap (thousands of small blocks
 // would fragment it until the program's own allocations fail). When the open slab is full, the
@@ -311,7 +332,43 @@ static void slab_start(u32 f) {   // frame f (its unit already packed to lz_buf)
 #ifdef K64_VM_ROMTRACE
 static bool vmd_trace_quiet;   // k64_vm_data_map_rom's eager fill is not a touch
 #endif
+// The n-byte stream at PI address cart, unpacked (n == UNIT: stored raw) into the unit at dst.
+static void pack_read(u8 *dst, u32 cart, u32 n) {
+  u8 *to = n == UNIT ? dst : pack_buf;
+  k64_dcache_writeback_invalidate(to, (n + 1) & ~1u);
+  while (PI_STATUS & (PI_ST_DMA_BUSY | PI_ST_IO_BUSY)) {}
+  PI_DRAM_ADDR = (u32)to & 0x1fffffffu;
+  PI_CART_ADDR = cart;
+  PI_WR_LEN = ((n + 1) & ~1u) - 1;
+  while (PI_STATUS & (PI_ST_DMA_BUSY | PI_ST_IO_BUSY)) {}
+  PI_STATUS = PI_WR_CLR_INTR;
+  if (n != UNIT) k64_lz4_decode(dst, UNIT, pack_buf, n);
+}
+
+// Unpacks block i of the LZ4 range into the frame at phys.
+static void pack_fetch(u32 phys, u32 i) {
+  u32 t0 = K64_C0_READ(9);
+  u8 *dst = (u8 *)K64_KSEG0(phys);
+  u32 off = pack_tab[2 * i], n = pack_tab[2 * i + 1];
+  k64_dcache_writeback_invalidate(dst, UNIT);   // the evicted unit's lines
+  if (n == 0) {
+    for (u32 k = 0; k < UNIT; k += 8) *(u64 *)(dst + k) = 0;
+  } else
+    pack_read(dst, pack_cart + off, n);
+  if (pack_xtab && pack_xtab[2 * i + 1]) {
+    pack_read(pack_xbuf, pack_xcart + pack_xtab[2 * i], pack_xtab[2 * i + 1]);
+    for (u32 k = 0; k < UNIT; k += 8) *(u64 *)(dst + k) ^= *(const u64 *)(pack_xbuf + k);
+  }
+  k64_dcache_writeback_invalidate(dst, UNIT);
+  vmd_stats.lz_loads++;
+  vmd_stats.lz_ticks += K64_C0_READ(9) - t0;
+}
+
 static void rom_fetch(u32 phys, u32 cart) {
+  if (cart < PACK_END) {
+    pack_fetch(phys, cart - PACK_FIRST);
+    return;
+  }
   u8 *dst = (u8 *)K64_KSEG0(phys);
   k64_dcache_writeback_invalidate(dst, UNIT);   // the evicted unit's lines
   while (PI_STATUS & (PI_ST_DMA_BUSY | PI_ST_IO_BUSY)) {}
@@ -322,7 +379,7 @@ static void rom_fetch(u32 phys, u32 cart) {
   PI_STATUS = PI_WR_CLR_INTR;
   vmd_stats.rom_loads++;
 #ifdef K64_VM_ROMTRACE
-  if (!vmd_trace_quiet) k64_printf("[romf] %08x\n", cart);   // measurement builds only (NFS3 tools/sparse_touch.py)
+  if (!vmd_trace_quiet) k64_printf("[romf] %08x\n", cart);   // measurement builds only (page access trace)
 #endif
   if (!(cart & 1)) return;
   u32 last = cart + UNIT - 1;
@@ -370,7 +427,9 @@ static u32 vmd_evict(void) {
         vmd_stats.swap_full++;
         continue;
       }
+      u32 tp = tnow();
       u32 n = lz_pack(src, lz_buf, UNIT - 64);
+      g_packT += tnow() - tp, g_packN++;
       // packed units go to slabs (guest frames), never the host heap: thousands of small
       // blobs fragment it until the host's own allocations fail; raw ones still use the heap
       u8 *blob = n ? slab_alloc(n) : k64_malloc(UNIT);
@@ -410,7 +469,14 @@ static u32 vmd_evict(void) {
 
 // Slow path, called from k64_vm_refill with EXL still set (interrupts masked, no nested
 // exception possible: everything here is resident). Returns the unit's EntryLo0, 0 = not ours.
+static u32 vmd_fault0(u32 va);
 static u32 vmd_fault(u32 va) {
+  u32 t = tnow();
+  u32 r = vmd_fault0(va);
+  g_faultT += tnow() - t, g_faultN++;
+  return r;
+}
+static u32 vmd_fault0(u32 va) {
   u32 unit = (va - k64_vmd_base) / UNIT;
   if (!k64_vmd_table || unit >= k64_vmd_units) return 0;
   bool store = (K64_C0_READ(13) & 0x7C) != (2u << 2);   // Mod or store miss
@@ -451,12 +517,14 @@ static u32 vmd_fault(u32 va) {
       __builtin_memcpy(dst, (void *)(sw & ~SWAP_RAW), UNIT);
       vmd_stats.swap_bytes -= UNIT;
       vmd_stats.swap_raw--;
-    } else
+    } else {
+      k64_unpack_count++;
       vmd_stats.swap_bytes -= lz_unpack((const u8 *)sw, dst);
+    }
     swap_free(sw);
     vmd_stats.restored++;
     if (k64_vm_restore_hook) k64_vm_restore_hook(k64_vmd_base + unit * UNIT);   // TEMP swaphist
-  } else if (sw == 0 && vmd_fill)
+  } else if (sw == 0 && vmd_fill && ++g_fillN)
     vmd_fill(k64_vmd_base + unit * UNIT, dst, UNIT);
   else
     for (u32 i = 0; i < UNIT; i += 8) *(u64 *)(dst + i) = 0;
@@ -471,13 +539,16 @@ static u32 vmd_fault(u32 va) {
 }
 
 u32 k64_vm_fault(u32 va) {
-  u32 unit = (va - k64_vm_base) / UNIT;
+  u32 unit = (va - k64_vm_base) / cunit;
   if (!k64_vm_table || unit >= k64_vm_units) return vmd_fault(va);
   if ((K64_C0_READ(13) & 0x7C) == (1u << 2)) return 0;   // store to the paged code: fault
   if (k64_vm_table[unit]) {           // resident but refilled here (cannot happen via asm)
     stats.refills++;
-    return k64_vm_table[unit] & ~REF;
+    if (!k64_vm_code4k) return k64_vm_table[unit] & ~REF;
+    tlb_drop(va);
+    return 1;
   }
+  u32 t0 = k64_count();
   // CLOCK: a frame whose unit was refilled since the hand last passed gets a second chance
   // (flag cleared, TLB entry dropped so its next use refills and marks it again); the first
   // unreferenced one goes. Two turns at most: the first clears every flag.
@@ -487,23 +558,29 @@ u32 k64_vm_fault(u32 va) {
     hand = hand + 1 == nframes ? 0 : hand + 1;
     u32 u = old = owner[f];
     if (u == NONE) break;
+    if (keep[u]) continue;
     if (k64_vm_table[u] & REF) {
       k64_vm_table[u] &= ~REF;
-      tlb_drop(k64_vm_base + u * UNIT);
+      tlb_drop(k64_vm_base + u * cunit);
       stats.second++;
       continue;
     }
     k64_vm_table[u] = 0;
-    tlb_drop(k64_vm_base + u * UNIT);
+    tlb_drop(k64_vm_base + u * cunit);
     break;
   }
-  u32 phys = pool_phys + f * UNIT, off = unit * UNIT;
-  u32 len = rom_len - off < UNIT ? rom_len - off : UNIT;
+  u32 phys = fphys[f], off = unit * cunit;
+  u32 len = rom_len - off < cunit ? rom_len - off : cunit;
   // Only the frame's own lines go. D-cache (8 KiB, index = VA bits 12:4): a unit and its
   // frame are both 8 KiB aligned, so the KSEG0 alias hits the same lines; the code is never
   // stored to (D=0), so nothing is dirty and the hit ops never write back other data.
-  for (u32 a = (u32)K64_KSEG0(phys); a < (u32)K64_KSEG0(phys) + UNIT; a += K64_DCACHE_LINE)
+  for (u32 a = (u32)K64_KSEG0(phys); a < (u32)K64_KSEG0(phys) + cunit; a += K64_DCACHE_LINE)
     K64_CACHE_OP(K64_D_HIT_WB_INV, a);   // (the helper turns 8 KiB into a whole sweep)
+  // 4 KiB units: the old unit's (clean) D lines may sit at the other colour of its mapped address
+  if (k64_vm_code4k && old != NONE) {
+    u32 dx = 0x80000000u | ((k64_vm_base + old * cunit) & (K64_DCACHE_SIZE - 1));
+    for (u32 a = dx; a < dx + cunit; a += K64_DCACHE_LINE) K64_CACHE_OP(K64_D_INDEX_WB_INV, a);
+  }
   while (PI_STATUS & (PI_ST_DMA_BUSY | PI_ST_IO_BUSY)) {}
   PI_DRAM_ADDR = phys;
   PI_CART_ADDR = rom_cart + off;
@@ -514,36 +591,47 @@ u32 k64_vm_fault(u32 va) {
   // mapped address, which no longer translates. Index-invalidate those 8 KiB of indices
   // (256 lines) through KSEG0 instead of the whole cache.
   if (old != NONE) {
-    u32 ix = 0x80000000u | ((k64_vm_base + old * UNIT) & (K64_ICACHE_SIZE - 1));
-    for (u32 a = ix; a < ix + UNIT; a += K64_ICACHE_LINE) K64_CACHE_OP(K64_I_INDEX_INVALIDATE, a);
+    u32 ix = 0x80000000u | ((k64_vm_base + old * cunit) & (K64_ICACHE_SIZE - 1));
+    for (u32 a = ix; a < ix + cunit; a += K64_ICACHE_LINE) K64_CACHE_OP(K64_I_INDEX_INVALIDATE, a);
   }
   owner[f] = unit;
+  if (hits[unit] != 0xFFFFu) hits[unit]++;
   stats.loads++;
   stats.rom_bytes += len;
   // PFN | C=3 (cacheable noncoherent) | V | G; D=0: read-only
   u32 lo = ((phys >> 12) << 6) | (3u << 3) | 2u | 1u;
   k64_vm_table[unit] = lo;
-  return lo;
+  stats.load_ticks += k64_count() - t0;
+  if (!k64_vm_code4k) return lo;
+  tlb_drop(va);   // the pair's entry with this half invalid
+  return 1;       // the fast path writes both halves from the table
 }
+
+void k64_vm_code_4k(bool on) { k64_vm_code4k = on; }
 
 bool k64_vm_init(void *pool, u32 size) {
   if (!__k64_vm_start || __k64_vm_end <= __k64_vm_start) return false;
   k64_vm_base = (u32)__k64_vm_start & ~(UNIT - 1);
+  cunit = k64_vm_code4k ? 0x1000u : UNIT;
   rom_len = (u32)(__k64_vm_end - (const u8 *)k64_vm_base);
   rom_cart = 0x10000000u + (u32)__k64_vm_rom - ((u32)__k64_vm_start - k64_vm_base);
-  k64_vm_units = (rom_len + UNIT - 1) / UNIT;
+  k64_vm_units = (rom_len + cunit - 1) / cunit;
+  if (k64_vm_code4k) k64_vm_units = (k64_vm_units + 1) & ~1u;   // the refill reads pairs
   u32 p = ((u32)pool + UNIT - 1) & ~(UNIT - 1);   // 8 KiB: the fault's D$ ops go through the KSEG0 alias
   size -= p - (u32)pool;
-  nframes = size / UNIT;
+  nframes = size / cunit;
   K64_ASSERT(nframes >= 2);
   if (nframes > k64_vm_units) nframes = k64_vm_units;
-  pool_phys = K64_PHYS(p);
   static u32 *tab;
-  tab = k64_malloc(k64_vm_units * 4 + nframes * 4);
-  K64_ASSERT(tab);
+  tab = k64_malloc(k64_vm_units * 4 * 3);   // table; owner and fphys: room for k64_vm_add
+  hits = k64_malloc(k64_vm_units * 3);
+  K64_ASSERT(tab && hits);
+  keep = (u8 *)(hits + k64_vm_units);
+  k64_vm_keep_reset();
   owner = tab + k64_vm_units;
+  fphys = owner + k64_vm_units;
   for (u32 i = 0; i < k64_vm_units; i++) tab[i] = 0;
-  for (u32 i = 0; i < nframes; i++) owner[i] = NONE;
+  for (u32 i = 0; i < nframes; i++) owner[i] = NONE, fphys[i] = K64_PHYS(p) + i * cunit;
   hand = 0;
   stats = (k64_vm_stats_t){ .units = k64_vm_units, .frames = nframes };
   u32 sr = k64_status();
@@ -554,10 +642,67 @@ bool k64_vm_init(void *pool, u32 size) {
   return true;
 }
 
+void k64_vm_keep_reset(void) {
+  if (!hits) return;
+  for (u32 u = 0; u < k64_vm_units; u++) hits[u] = 0, keep[u] = 0;
+}
+
+u32 k64_vm_keep_hot(u32 size) {
+  if (!hits) return 0;
+  u32 n = size / cunit, got = 0;
+  if (n > nframes / 2) n = nframes / 2;   // the policy needs frames left to replace
+  for (u32 u = 0; u < k64_vm_units; u++) keep[u] = 0;
+  for (; got < n; got++) {
+    u32 best = NONE, top = 1;   // a single load is not a repeat fault
+    for (u32 u = 0; u < k64_vm_units; u++)
+      if (!keep[u] && hits[u] > top) best = u, top = hits[u];
+    if (best == NONE) break;
+    keep[best] = 1;
+  }
+  return got;
+}
+
+bool k64_vm_add(void *mem, u32 size) {
+  u32 n = size / cunit;
+  if (!k64_vm_table || (u32)mem & (cunit - 1) || !n || n > k64_vm_units - nframes) return false;
+  u32 sr = k64_status();
+  k64_set_status(sr & ~1u);
+  for (u32 i = 0; i < n; i++) owner[nframes + i] = NONE, fphys[nframes + i] = K64_PHYS(mem) + i * cunit;
+  nframes += n;
+  stats.frames = nframes;
+  k64_set_status(sr);
+  return true;
+}
+
+void k64_vm_remove(u32 size) {
+  u32 n = size / cunit;
+  if (!k64_vm_table) return;
+  u32 sr = k64_status();
+  k64_set_status(sr & ~1u);
+  for (; n && nframes > 2; n--) {
+    u32 u = owner[--nframes];
+    if (u == NONE) continue;
+    k64_vm_table[u] = 0;
+    tlb_drop(k64_vm_base + u * cunit);
+    // no line may outlive the frame: D-cache (clean, but the memory gets a new owner) and,
+    // as in the fault, the I-cache lines of the unit
+    for (u32 a = (u32)K64_KSEG0(fphys[nframes]); a < (u32)K64_KSEG0(fphys[nframes]) + cunit; a += K64_DCACHE_LINE)
+      K64_CACHE_OP(K64_D_HIT_WB_INV, a);
+    u32 dx = 0x80000000u | ((k64_vm_base + u * cunit) & (K64_DCACHE_SIZE - 1));
+    if (k64_vm_code4k)
+      for (u32 a = dx; a < dx + cunit; a += K64_DCACHE_LINE) K64_CACHE_OP(K64_D_INDEX_WB_INV, a);
+    u32 ix = 0x80000000u | ((k64_vm_base + u * cunit) & (K64_ICACHE_SIZE - 1));
+    for (u32 a = ix; a < ix + cunit; a += K64_ICACHE_LINE) K64_CACHE_OP(K64_I_INDEX_INVALIDATE, a);
+  }
+  if (hand >= nframes) hand = 0;
+  stats.frames = nframes;
+  k64_set_status(sr);
+}
+
 bool k64_vm_pin(void *mem, u32 size) {
   const u32 PAIR = 0x80000u;   // one wired entry: even + odd 256 KiB pages
   u32 n = size / PAIR;
-  if (!k64_vm_table || !n || n > 8 || size % PAIR || (u32)mem & (PAIR / 2 - 1) ||
+  if (!k64_vm_table || k64_vm_code4k || !n || n > 8 || size % PAIR || (u32)mem & (PAIR / 2 - 1) ||
       k64_vm_base & (PAIR - 1) || size > k64_vm_units * UNIT)
     return false;
   u32 phys = K64_PHYS(mem), len = rom_len < size ? rom_len : size;
@@ -678,14 +823,15 @@ static u32 vmd_cheap_frame(u32 lim) {
   return NONE;
 }
 
-u32 k64_vm_data_shrink(void) {
-  static bool busy;
-  if (busy || !vmd_swap || vmd_pieces < 2 || !vmd_piece_mem[vmd_pieces - 1]) return 0;
+// Piece L (not the first) leaves the region; the frames of the pieces after it renumber.
+static bool vmd_busy;   // frames are being moved or evicted outside a fault
+static u32 vmd_drop_piece(u32 L) {
+  if (vmd_busy || !vmd_swap || !L) return 0;
   u32 sr = k64_status();
   if (sr & 2u) return 0;   // EXL: inside the fault path / grow hook
   k64_set_status(sr & ~1u);
-  busy = true;
-  u32 L = vmd_pieces - 1, lo = vmd_piece_end[L - 1], hi = vmd_piece_end[L];
+  vmd_busy = true;
+  u32 lo = vmd_piece_end[L - 1], hi = vmd_piece_end[L];
   u32 top = vmd_stats.used < hi ? vmd_stats.used : hi;
   u32 ret = 0;
   for (u32 f = lo; f < top; f++)
@@ -754,17 +900,68 @@ u32 k64_vm_data_shrink(void) {
   k64_free(vmd_piece_mem[L]);
   vmd_piece_mem[L] = 0;
   ret = (hi - lo) * UNIT;
-  vmd_pieces = L;
-  vmd_stats.frames = lo;
-  if (vmd_stats.used > lo) vmd_stats.used = lo;
+  {
+    const u32 n = hi - lo, total = vmd_stats.frames;
+    for (u32 f = hi; f < total; f++) {
+      vmd_owner[f - n] = vmd_owner[f];
+      slab_live[f - n] = slab_live[f];
+      slab_bytes[f - n] = slab_bytes[f];
+    }
+    for (u32 f = total - n; f < total; f++) vmd_owner[f] = NONE;
+    if (slab_f != NONE && slab_f >= hi) slab_f -= n;
+    for (u32 i = L; i + 1 < vmd_pieces; i++) {
+      vmd_piece_phys[i] = vmd_piece_phys[i + 1];
+      vmd_piece_end[i] = vmd_piece_end[i + 1] - n;
+      vmd_piece_mem[i] = vmd_piece_mem[i + 1];
+    }
+    vmd_piece_mem[--vmd_pieces] = 0;
+    vmd_stats.frames = total - n;
+    if (vmd_stats.used >= hi) vmd_stats.used -= n;
+    else if (vmd_stats.used > lo) vmd_stats.used = lo;
+  }
   if (vmd_hand >= lo) vmd_hand = 0;
   vmd_stats.shrunk++;
 out:   // frames emptied here (and victims taken) change the free count
   vmd_nfree = 0;
   for (u32 f = 0; f < vmd_stats.used; f++) vmd_nfree += vmd_owner[f] == NONE;
-  busy = false;
+  vmd_busy = false;
   k64_set_status(sr);
   return ret;
+}
+
+static u32 shrink0(void);
+void k64_vm_data_reserve(u32 want) {
+  if (vmd_busy || !vmd_swap || vmd_nfree >= want || vmd_stats.used < vmd_stats.frames) return;
+  u32 sr = k64_status();
+  if (sr & 2u) return;
+  k64_set_status(sr & ~1u);
+  vmd_busy = true;
+  u32 f = vmd_evict();
+  if (f != NONE && vmd_owner[f] != NONE) {
+    vmd_owner[f] = NONE;
+    vmd_nfree++;
+  }
+  vmd_busy = false;
+  k64_set_status(sr);
+}
+
+u32 k64_vm_data_shrink(void) {
+  u32 t = tnow();
+  u32 r = shrink0();
+  g_dropT += tnow() - t;
+  return r;
+}
+static u32 shrink0(void) {
+  // the newest heap piece leaves; static pieces given after it stay
+  u32 L = vmd_pieces ? vmd_pieces - 1 : 0;
+  while (L && !vmd_piece_mem[L]) L--;
+  return vmd_drop_piece(L);
+}
+
+u32 k64_vm_data_take_pool(void *pool) {
+  u32 L = vmd_pieces ? vmd_pieces - 1 : 0;
+  while (L && vmd_piece_phys[L] != K64_PHYS(pool)) L--;
+  return vmd_drop_piece(L);
 }
 
 void k64_vm_data_set_grow(k64_vm_grow_t grow) { vmd_grow = grow; }
@@ -820,6 +1017,34 @@ bool k64_vm_data_map_rom(u32 va, u32 cart) {
   }
   vmd_swap[u] = cart;
   k64_set_status(sr);
+  return true;
+}
+
+bool k64_vm_data_map_lz4(u32 va, u32 units, u32 cart, const u32 *tab) {
+  u32 u0 = (va - k64_vmd_base) / UNIT;
+  if (!vmd_swap || va & (UNIT - 1) || u0 >= k64_vmd_units || units > k64_vmd_units - u0 ||
+      units >= PACK_END - PACK_FIRST || cart >= 0x80000000u || cart < PACK_END)
+    return false;
+  for (u32 i = 0; i < units; i++)
+    if (vmd_pin[u0 + i]) return false;
+  if (!pack_buf && !(pack_buf = k64_memalign(16, UNIT))) return false;
+  k64_vm_data_discard(va, units * UNIT);
+  u32 sr = k64_status();
+  k64_set_status(sr & ~1u);
+  pack_tab = tab;
+  pack_cart = cart;
+  pack_xtab = 0;
+  for (u32 i = 0; i < units; i++) vmd_swap[u0 + i] = PACK_FIRST + i;
+  k64_set_status(sr);
+  return true;
+}
+
+bool k64_vm_data_map_lz4_xor(u32 va, u32 units, u32 cart, const u32 *tab, u32 xcart, const u32 *xtab) {
+  if (xcart >= 0x80000000u || xcart < PACK_END) return false;
+  if (!pack_xbuf && !(pack_xbuf = k64_memalign(16, UNIT))) return false;
+  if (!k64_vm_data_map_lz4(va, units, cart, tab)) return false;
+  pack_xcart = xcart;   // no unit of the range is resident yet, none has been unpacked
+  pack_xtab = xtab;
   return true;
 }
 
@@ -893,6 +1118,10 @@ __asm__(
   "  .set push\n  .set noreorder\n  .set noat\n  .set mips3\n"
   "  .global k64_vm_refill\n"
   "k64_vm_refill:\n"
+  "  lui   $k1, %hi(k64_vm_code4k)\n"      // general vector with 4 KiB units (invalid half)
+  "  lw    $k1, %lo(k64_vm_code4k)($k1)\n"
+  "  bnez  $k1, k64_vm_refill4\n"
+  "  nop\n"
   "  lui   $k1, %hi(k64_vm_table)\n"
   "  lw    $k1, %lo(k64_vm_table)($k1)\n"
   "  beqz  $k1, 3f\n"                     // code pager not initialised
@@ -980,7 +1209,78 @@ __asm__(
   "  ld $25, 128($k0)\n  ld $31, 136($k0)\n  ld $29, 144($k0)\n"
   "  beqz  $k1, k64_exc_fault\n"
   "  move  $k0, $k1\n"
+  "  addiu $k1, $k1, -1\n"
+  "  beqz  $k1, 5f\n"                     // 1: a 4 KiB code unit, write the pair from the table
+  "  nop\n"
   "  b     1b\n"
   "  nop\n"
+  // ---- 4 KiB code units: per-page table, a pair of pages per TLB entry
+  "  .global k64_vm_refill4\n"
+  "k64_vm_refill4:\n"
+  "  lui   $k1, %hi(k64_vm_table)\n"
+  "  lw    $k1, %lo(k64_vm_table)($k1)\n"
+  "  beqz  $k1, 3b\n"
+  "  mfc0  $k0, $8\n"
+  "  lui   $k1, %hi(k64_vm_base)\n"
+  "  lw    $k1, %lo(k64_vm_base)($k1)\n"
+  "  subu  $k0, $k0, $k1\n"
+  "  srl   $k0, $k0, 12\n"
+  "  lui   $k1, %hi(k64_vm_units)\n"
+  "  lw    $k1, %lo(k64_vm_units)($k1)\n"
+  "  sltu  $k1, $k0, $k1\n"
+  "  beqz  $k1, 3b\n"                     // not the paged code: the data region
+  "  sll   $k0, $k0, 2\n"
+  "  lui   $k1, %hi(k64_vm_table)\n"
+  "  lw    $k1, %lo(k64_vm_table)($k1)\n"
+  "  addu  $k1, $k1, $k0\n"
+  "  lw    $k0, 0($k1)\n"
+  "  beqz  $k0, 2b\n"                     // page not resident
+  "  nop\n"
+  "  sb    $k0, 0($k1)\n"                 // referenced
+  "  b     6f\n"
+  "  nop\n"
+  "5:\n"                                  // back from the slow path
+  "  mfc0  $k0, $8\n"
+  "  lui   $k1, %hi(k64_vm_base)\n"
+  "  lw    $k1, %lo(k64_vm_base)($k1)\n"
+  "  subu  $k0, $k0, $k1\n"
+  "  srl   $k0, $k0, 12\n"
+  "  sll   $k0, $k0, 2\n"
+  "  lui   $k1, %hi(k64_vm_table)\n"
+  "  lw    $k1, %lo(k64_vm_table)($k1)\n"
+  "  addu  $k1, $k1, $k0\n"
+  "6:\n"
+  "  srl   $k1, $k1, 3\n"                 // the even page's entry (table 8-byte aligned)
+  "  sll   $k1, $k1, 3\n"
+  "  lw    $k0, 0($k1)\n"
+  "  sll   $k0, $k0, 8\n"
+  "  bnez  $k0, 7f\n"
+  "  srl   $k0, $k0, 8\n"
+  "  li    $k0, 1\n"                      // invalid half, G set (global needs it in both)
+  "7:\n"
+  "  mtc0  $k0, $2\n"
+  "  lw    $k0, 4($k1)\n"
+  "  sll   $k0, $k0, 8\n"
+  "  bnez  $k0, 8f\n"
+  "  srl   $k0, $k0, 8\n"
+  "  li    $k0, 1\n"
+  "8:\n"
+  "  mtc0  $k0, $3\n"
+  "  mfc0  $k0, $8\n"
+  "  srl   $k0, $k0, 13\n"
+  "  sll   $k0, $k0, 13\n"
+  "  mtc0  $k0, $10\n"
+  "  mtc0  $zero, $5\n"
+  "  nop\n  nop\n"
+  "  tlbwr\n"
+  "  nop\n  nop\n"
+  "  eret\n"
   "  .set pop\n"
   "  .previous\n");
+
+void k64_vm_preload(const u16 *code, u32 ncode, const u16 *data, u32 ndata) {
+  for (u32 i = 0; i < ncode; i++)
+    if (k64_vm_table && code[i] < k64_vm_units) (void)*(volatile u8 *)(k64_vm_base + code[i] * 4096u);
+  for (u32 i = 0; i < ndata; i++)
+    if (k64_vmd_table && data[i] < k64_vmd_units) (void)*(volatile u8 *)(k64_vmd_base + data[i] * UNIT);
+}

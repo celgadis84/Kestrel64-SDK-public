@@ -284,7 +284,7 @@ static void fighter_tick(k64_fight_t *m, u32 s) {
     if (f->move < 0) { to_idle(f); break; }
     f->vx = f->face * cur(f)->vx;
     if (end && !air) { to_idle(f); break; }
-    if (f->contact && !air && f->moves[f->move].cancel) try_moves(m, f, true);
+    if (f->contact && !air && f->moves[f->move].cancel && !(cur(f)->flags & K64_FFF_NOCANCEL)) try_moves(m, f, true);
     break;
   }
   case K64_FST_BLOCKSTUN:

@@ -319,3 +319,7 @@ estimated (`rdpframe.py`: 469 prims, 243 k px, no redundant texture loads).
 Gaps: records are 32 bytes (a 16-byte one would need a new ucode); no scale / rotation (use
 `k64/sprite.h`); no skip of the TMEM reload when two consecutive records use the same frame;
 mirrors cost texel memory.
+
+## Additive records and 2D lights (k64/light2d.h)
+
+`k64_raster_additive(r, true)` switches the translucent record kinds (2 texture, 4 rect) of a raster context from alpha blend to additive (`pixel * a + memory`, FORCE_BLEND, no divide); `k64_raster_rect` draws a translucent / solid rect (a darkness layer). `k64_light2d_*` bakes CI8 soft discs at init and draws one record per light: the palette ramps black -> colour x intensity (16 cached palettes), so lights add up over the darkness layer. All of it is RSP-expanded blit-list work; the CPU writes 32 bytes per light.

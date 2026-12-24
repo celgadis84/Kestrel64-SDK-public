@@ -103,6 +103,9 @@ two include the CPU's layout. The image is identical in all three.
 RSP, bilinear): the same emission path as `k64_ui_needle`, nothing drawn by the CPU. A game that draws 3D with the aspect x 4/3 for a 16:9 TV uses 0.75 so its HUD and
 text keep their shape. Set it before the draw and back to 1 after; flat rectangles / bars should be drawn at 1. Only under `k64_font_target`.
 
+`k64_font_set_scale(xs, ys, pivot_x, pivot_y)` is the two-axis version (text of another size than the baked one: HUD text widgets with a scale; the engine
+pivots at the text origin). Same rotated records, `k64_font_set_xscale` = `ys` 1.
+
 ## Fonts shipped
 
 `assets/fonts/`: Lato (SIL OFL 1.1) and m5x7 (Daniel Linssen, free with attribution).

@@ -318,9 +318,10 @@ tri_s3:
     addiu   $t1, $t1, -1
     sltu    $t1, $t5, $t1
     bnez    $t1, tri_done
-    nop
-.endif
+    vrcp    vrf[4], vhml[5]             // (in the delay slot: harmless when dropped)
+.else
     vrcp    vrf[4], vhml[5]
+.endif
     mtc2    $t4, vfy[6]
     slt     lft, $zero, nzv             // NZ > 0
     veq     vjunk, vzero, vhml[1q]      // horizontal edge (HY, MY, LY = 0 in lanes 0, 2, 4): slope 0

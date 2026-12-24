@@ -145,18 +145,18 @@ def quantise(page, used):
     return full.convert('RGB')
 
 
-def build(m, uv1, tp, imgs, tri_sector, pw=64, ph=32, bias=0, lm_tmem=0, base_tmem=None):
+def build(m, uv1, tp, imgs, tri_sector, pw=64, ph=32, bias=0, lm_tmem=0, base_tmem=None, rgba=False):
     """-> lm dict for k64world.write_blob (pages, tri_patch, patches, patch_page, patch_shift)."""
     key = hashlib.sha1(b'k64lm2')
     for arr in (m.uv[m.tris].astype(np.float64), uv1, tp, tri_sector):
         key.update(np.ascontiguousarray(arr).tobytes())
     for im in imgs:
         key.update(np.ascontiguousarray(im).tobytes())
-    key.update(repr((pw, ph, bias, lm_tmem, base_tmem)).encode())
-    return key.hexdigest(), lambda: _build(m, uv1, tp, imgs, tri_sector, pw, ph, bias, lm_tmem, base_tmem)
+    key.update(repr((pw, ph, bias, lm_tmem, base_tmem) + (('rgba16',) if rgba else ())).encode())
+    return key.hexdigest(), lambda: _build(m, uv1, tp, imgs, tri_sector, pw, ph, bias, lm_tmem, base_tmem, rgba)
 
 
-def _build(m, uv1, tp, imgs, tri_sector, pw, ph, bias, lm_tmem, base_tmem):
+def _build(m, uv1, tp, imgs, tri_sector, pw, ph, bias, lm_tmem, base_tmem, rgba=False):
     from PIL import Image
     patches = fit_patches(m, uv1, tp, imgs, pw, ph, bias)
     # near patches share pages: sector of the patch's first triangle, then tallest first (shelves)
@@ -174,7 +174,9 @@ def _build(m, uv1, tp, imgs, tri_sector, pw, ph, bias, lm_tmem, base_tmem):
         offs.append((x + 1, y + 1))
         ppage.append(pi)
         shifts.append((p['ss'], p['st']))
-    return dict(pages=[quantise(pg[i], used[i]) for i in range(npages)], size=(pw, ph), tri_patch=tp.tolist(), patches=offs, patch_page=ppage, patch_shift=shifts,
+    # rgba: the pages are RGBA16 textures (k64world --lm-duo), no palette to fit
+    full = lambda i: Image.fromarray(np.clip(np.round(pg[i]), 0, 255).astype(np.uint8))
+    return dict(pages=[full(i) if rgba else quantise(pg[i], used[i]) for i in range(npages)], size=(pw, ph), tri_patch=tp.tolist(), patches=offs, patch_page=ppage, patch_shift=shifts,
                 lm_tmem=lm_tmem, base_tmem=base_tmem if base_tmem is not None else pw * ph // 2,
                 smin=[(p['smin'], p['tmin']) for p in patches])
 

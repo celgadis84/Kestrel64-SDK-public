@@ -140,6 +140,8 @@ typedef struct {
   k64_bul_group_t grp[K64_BUL_GROUPS];
   const k64_bul_pat_t *pats;      // pattern table of the owner (K64_BS_START / k64_bul_start index it)
   float tx, ty;                   // aim target (the ship)
+  float tx2, ty2;                 // second aim target (coop): an emitter aims at the nearer one; tgt2 = 0 off
+  u32 tgt2;
   // cull rectangle (bullets whose centre leaves it die), Q16: origin + extent (unsigned range test)
   s32 cx0, cy0;
   u32 cw, ch;
@@ -149,6 +151,10 @@ typedef struct {
   s32 hg;                         // coarse square bound (Q16 half-width); hlim = 0 when off
   u32 hlim;
   u32 hits, grazes, culled, spawned, dropped;    // since the last k64_bul_reset_stats
+  // second ship's hitbox (coop): hlim2 = 0 off
+  s32 hx2, hy2, hg2;
+  u32 hr82, gr82, hlim2;
+  u32 hits2, grazes2;
   // targets of player bullets
   u32 nt;
   s32 tgx[K64_BUL_TARGETS], tgy[K64_BUL_TARGETS];
@@ -176,6 +182,10 @@ void k64_bul_reset_stats(k64_bul_t *p);
 // Aim target and ship hitbox (r < 0: hostile bullets pass through). Call every tick before the update.
 void k64_bul_set_target(k64_bul_t *p, float x, float y);
 void k64_bul_set_hitbox(k64_bul_t *p, float x, float y, float r, float graze_r);
+// Coop: second ship. Emitters aim at the nearer target (set_target2 on = 1), hostile bullets also test the second hitbox
+// (r < 0 off); its hits / grazes count in hits2 / grazes2. Cost with it off: one test per hostile bullet and tick.
+void k64_bul_set_target2(k64_bul_t *p, float x, float y, bool on);
+void k64_bul_set_hitbox2(k64_bul_t *p, float x, float y, float r, float graze_r);
 
 // Group origin (an emitter group follows it: set it every tick); group_off stops its emitters' shots.
 void k64_bul_group_move(k64_bul_t *p, u32 group, float x, float y);

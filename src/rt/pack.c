@@ -1,74 +1,24 @@
-// kestrel64-sdk — LZ4 block decoder, RAM and streamed in place from ROM (see k64/pack.h).
+// kestrel64-sdk — LZ4 block decoder, RAM (C) and in place from ROM racing the PI DMA (see k64/pack.h).
 //
-// In-place layout: dst[0 .. buf_size) with the stream at D = buf_size - align8(packed).
-// tools/k64pack.py sizes buf_size so that output + 32 <= unread input at every point:
-// room for the fast paths' overcopy, and the decoder never writes a D$ line that still
-// holds stream bytes to read, nor one that a DMA in flight will fill. Reads stop at `avail`, 16-byte aligned until the last chunk,
-// so no line beyond the DMA'd data is ever cached.
+// From ROM: the whole stream is one PI DMA into the top of dst, and the assembly decoder of
+// libdragon (lz4_dec_fast.S, Unlicense; the pattern is that of its asset.c) runs behind it,
+// reading only what has landed. In-place layout: dst[0 .. buf_size) with the stream at
+// D = buf_size - align8(packed). buf_size keeps the output below the unread input
+// (tools/k64pack.py: output + 32 <= input at every point) and the 8 bytes of overcopy inside dst.
 #include <k64/pack.h>
 #include <k64/pi.h>
 #include <k64/cpu.h>
 #include <k64/mem.h>
 #include <k64/debug.h>
 
-#define CHUNK_MIN 1024u      // first PI DMA: small, so decoding starts early
-#define CHUNK_MAX 8192u      // later ones double up to this
-#define POLL      512u        // stream bytes between PI status checks (see set_lim)
-
 // 64-bit access that does not need 8-byte alignment: the fast paths run at any output offset.
 typedef u64 u64_un __attribute__((aligned(1), may_alias));
 
 typedef struct {
-  const u8 *in, *lim;           // fast path: bytes below lim need no check
-  const u8 *avail, *end;        // readable end, stream end
-  u8 *dma_next, *dma_end;       // streaming: next DMA destination, end of the padded stream
-  u32 rom_next, chunk;
-  bool busy;
+  const u8 *in, *end;           // next byte, stream end
 } src_t;
 
-
-static void set_lim(src_t *s) {
-  // While DMA work remains, come back every POLL bytes to start the next chunk as soon as
-  // the PI is free (one PI_STATUS read per POLL bytes of stream).
-  u32 left = s->avail - s->in;
-  s->lim = s->dma_next == s->dma_end && !s->busy ? s->avail : s->in + (left > POLL ? POLL : left);
-}
-
-// Retires the finished DMA, if any, then starts the next chunk. avail moves to what has landed.
-static void kick(src_t *s) {
-  if (s->busy) {
-    if (k64_pi_busy()) return;
-    PI_STATUS = PI_WR_CLR_INTR;
-    s->busy = false;
-    s->avail = s->dma_next == s->dma_end ? s->end : (const u8 *)((u32)s->dma_next & ~15u);
-  }
-  if (s->dma_next < s->dma_end) {
-    u32 n = s->dma_end - s->dma_next;
-    // The decoder reads a chunk only once it has fully landed, so it trails the DMA by a
-    // chunk: shrink them towards the end to shorten the decode left after the last one.
-    u32 c = n / 2 > CHUNK_MIN ? (n / 2) & ~15u : CHUNK_MIN;   // DMA: 8-byte multiples
-    if (c > s->chunk) c = s->chunk;
-    if (n > c) n = c;
-    k64_pi_read_async(s->dma_next, s->rom_next, n);
-    if (s->chunk < CHUNK_MAX) s->chunk *= 2;
-    s->dma_next += n;
-    s->rom_next += n;
-    s->busy = true;
-  }
-}
-
-// Slow path: make in[0 .. n) readable.
-static K64_NOINLINE void refill(src_t *s, u32 n) {
-  kick(s);
-  while (s->in + n > s->avail) {
-    K64_ASSERT(s->busy);         // a valid stream never reads past its end
-    k64_pi_wait();
-    kick(s);
-  }
-  set_lim(s);
-}
-
-#define NEED(s, n) do { if (K64_UNLIKELY((s)->in + (n) > (s)->lim)) refill(s, n); } while (0)
+#define NEED(s, n) K64_ASSERT((s)->in + (n) <= (s)->end)   // a valid stream never reads past its end
 
 // Forward copy, exact (never reads or writes past n): dst may overlap src when dst < src
 // (in-place literals) or src + 8 <= dst (matches with offset >= 8).
@@ -100,7 +50,7 @@ static void lz4(src_t *s, u8 *out, u8 *out_lim) {
   for (;;) {
     u32 t, lit;
     // Fast literal path: token below 0xF0 (literals under 15), input and output room for the copy.
-    if (K64_LIKELY(s->in + 20 <= s->lim && out <= out_lim) && (t = *s->in) < 0xF0) {
+    if (K64_LIKELY(s->in + 20 <= s->end && out <= out_lim) && (t = *s->in) < 0xF0) {
       // up to 14 literals: copy 16, keep lit
       lit = t >> 4;
       cpy8(out, s->in + 1);
@@ -112,15 +62,10 @@ static void lz4(src_t *s, u8 *out, u8 *out_lim) {
       t = *s->in++;
       lit = t >> 4;
       if (lit == 15) lit = ext_len(s, lit);
-      while (lit) {
-        NEED(s, 1);
-        u32 k = s->avail - s->in;
-        if (k > lit) k = lit;
-        copy_fwd(out, s->in, k);
-        out += k;
-        s->in += k;
-        lit -= k;
-      }
+      NEED(s, lit);
+      copy_fwd(out, s->in, lit);
+      out += lit;
+      s->in += lit;
     }
     // A sequence with literals only ends the block: no offset follows.
     if (s->in == s->end) return;
@@ -156,11 +101,13 @@ static void lz4(src_t *s, u8 *out, u8 *out_lim) {
   }
 }
 
+u32 k64_unpack_count;
+
 u32 k64_lz4_decode(void *dst, u32 raw_size, const void *src, u32 packed_size) {
+  k64_unpack_count++;
   src_t s = {0};
   s.in = src;
-  // Whole stream already in RAM: no DMA, no limits.
-  s.end = s.lim = s.avail = s.in + packed_size;
+  s.end = s.in + packed_size;
   // 24 bytes of slack at the end for the fast paths' overcopy.
   lz4(&s, dst, (u8 *)dst + raw_size - 24);
   return raw_size;
@@ -179,24 +126,26 @@ k64_pack_hdr_t k64_pack_info(u32 rom_addr) {
   return h;
 }
 
+u32 decompress_lz4_full_fast(const void *in, u32 in_size, void *out);   // lz4_dec_fast.S
+
 // In-place decode of a ROM-resident stream: the stream sits at the top of dst while the output
-// grows up from its bottom, and the DMA runs ahead of the decoder.
+// grows up from its bottom, and the DMA runs ahead of the decoder. An interrupt handler can
+// only start its own PI DMA once this one is over, so the race stays safe.
 static u32 unpack_rom(void *dst, u32 rom_addr, const k64_pack_hdr_t *h) {
-  K64_ASSERT(((u32)dst & 15) == 0);
+  K64_ASSERT(((u32)dst & 15) == 0 && (u32)dst >> 29 == 4);   // KSEG0: the decoder compares with PI_DRAM_ADDR
   u32 padded = (h->packed_size + 7) & ~7u;
   u8 *d = (u8 *)dst + h->buf_size - padded;
   // The stream area must hold no dirty line a DMA could race with; the first line may
   // start below it (output area): the invalidate writes back its partial edge lines.
   k64_dcache_invalidate(d, padded);
-  src_t s = {
-    .in = d, .avail = d, .end = d + h->packed_size,
-    .dma_next = d, .dma_end = d + padded, .rom_next = rom_addr + sizeof *h, .chunk = CHUNK_MIN,
-  };
-  // Start the first chunk; the decoder waits for it in refill().
-  kick(&s);
-  set_lim(&s);
-  lz4(&s, dst, (u8 *)dst + h->raw_size - 24);
-  return h->raw_size;
+  k64_unpack_count++;
+  k64_pi_wait();
+  k64_pi_read_async(d, rom_addr + sizeof *h, padded);
+  u32 n = decompress_lz4_full_fast(d, h->packed_size, dst);
+  k64_pi_wait();
+  PI_STATUS = PI_WR_CLR_INTR;
+  K64_ASSERT(n == h->raw_size);
+  return n;
 }
 
 u32 k64_unpack_rom(void *dst, u32 rom_addr) {

@@ -33,6 +33,7 @@ static k64_b3body_t bodies[MAXB];
 static u16 sweep[MAXB];
 static k64_b3contact_t contacts[2 * MAXC];
 static k64_b3world_t W;
+static u8 g_edges;                         // box / mesh edge pass (W.mesh_edges) for the next world_reset
 static k64_vparticle_t parts[64];
 static k64_vlink_t links[128];
 static k64_vattach_t atts[4];
@@ -105,6 +106,10 @@ static bool build_scene(void) {
   box(V(4.5f, 0, 2), V(6, 0.2f, 5.5f), 190, 180, 140);             // three steps
   box(V(5.0f, 0, 2), V(6, 0.4f, 5.5f), 200, 190, 150);
   box(V(5.5f, 0, 2), V(6, 0.6f, 5.5f), 210, 200, 160);
+  // thin ridge along z (base 0.2 m, 0.5 m high, no end caps): a 1 m crate dropped on it has no corner inside a slope prism and no
+  // ridge vertex inside it, only the ridge line cuts its bottom face (box edge / triangle edge test, W.mesh_edges)
+  quad(V(-2.6f, 0, 2.5f), V(-2.6f, 0, 5.5f), V(-2.5f, 0.5f, 5.5f), V(-2.5f, 0.5f, 2.5f), V(-1, 1, 0), 170, 150, 120);
+  quad(V(-2.4f, 0, 2.5f), V(-2.4f, 0, 5.5f), V(-2.5f, 0.5f, 5.5f), V(-2.5f, 0.5f, 2.5f), V(1, 1, 0), 160, 140, 110);
   u32 need = k64_colmesh_mem_size(cverts, cidx, (u16)ntri, 3.f);
   if (need > sizeof colmem) {
     k64_printf("[91] colmesh needs %u bytes\n", need);
@@ -117,6 +122,7 @@ static bool build_scene(void) {
 static void world_reset(void) {
   k64_b3_init(&W, bodies, MAXB, sweep, contacts, MAXC);
   W.mesh = &mesh;
+  W.mesh_edges = g_edges;
   k64_vl_init(&VW, parts, 64, links, 128, atts, 4);
   VW.rb = &W;
   VW.mesh = &mesh;
@@ -251,6 +257,59 @@ static bool test_rope(void) {
 
 static u32 step_us_avg, step_us_max;
 
+// A 1 m crate dropped across the ridge: with the edge pass it stays on top of it (centre y about 1.0 m or tilted resting on the floor
+// corner, always > 0.6); without it the ridge is not seen and the crate sinks to the floor (y = 0.5).
+static bool test_ridge(void) {
+  float yv[2];
+  for (int on = 0; on < 2; on++) {
+    g_edges = (u8)on;
+    world_reset();
+    int bi = add_crate(V(-2.5f, 1.2f, 4.f), 0.5f);
+    for (int i = 0; i < 240; i++) sim_step();
+    yv[on] = bodies[bi].p.y;
+  }
+  g_edges = 0;
+  k64_printf("[91] test ridge y off=%d mm on=%d mm\n", MM(yv[0]), MM(yv[1]));
+  CHECK(yv[1] > 0.62f, "ridge crate sank (edge pass)", MM(yv[1]));
+  CHECK(yv[0] < 0.55f, "ridge ignored without the pass (limit changed?)", MM(yv[0]));
+  return true;
+}
+
+// A capsule lying across the ridge (radius 0.1, 1.2 m long: four samples 0.4 m apart, wider than the radius, so the ridge line used to
+// slip between two spheres): it must stay on top of it (centre above 0.45 m; the floor would be 0.1 m).
+static bool test_capridge(void) {
+  world_reset();
+  int bi = k64_b3_add_capsule(&W, V(-2.5f, 1.2f, 4.f), 0.1f, 0.5f, k64_quat_from_axis_angle(V(0, 0, 1), 1.5707963f), 150.f);
+  k64_b3_set_material(&W, bi, 0.5f, 0.1f);
+  for (int i = 0; i < 240; i++) sim_step();
+  float y = bodies[bi].p.y;
+  k64_printf("[91] test capridge y=%d mm\n", MM(y));
+  CHECK(y > 0.45f, "capsule sank through the ridge", MM(y));
+  return true;
+}
+
+// Cost of the level-mesh query: 4000 boxes of 0.5 m spread over the room (us for the whole loop, and triangles returned).
+static void bench_query(void) {
+  u16 tris[48];
+  u32 tot = 0, found = 0, rng2 = 777u;
+  for (int rep = 0; rep < 2; rep++) {
+    tot = 0;
+    found = 0;
+    rng2 = 777u;
+    u32 t = k64_count();
+    for (int i = 0; i < 4000; i++) {
+      rng2 = rng2 * 1664525u + 1013904223u;
+      float x = -5.5f + (float)(rng2 >> 20) * (11.f / 4096.f);
+      rng2 = rng2 * 1664525u + 1013904223u;
+      float z = -5.5f + (float)(rng2 >> 20) * (11.f / 4096.f);
+      k64_aabb_t b = { V(x - 0.25f, 0.f, z - 0.25f), V(x + 0.25f, 0.5f, z + 0.25f) };
+      found += k64_colmesh_query(&mesh, &b, tris, 48);
+    }
+    tot = K64_US(k64_count() - t);
+  }
+  k64_printf("[91] bench colmesh_query 4000 queries %u us (%u ns each), %u tris\n", tot, tot / 4u, found);
+}
+
 static bool test_drop(void) {
   world_reset();
   int first;
@@ -294,6 +353,14 @@ static bool self_test(void) {
   test_slide();
   test_rope();
   test_drop();
+  u32 a0 = step_us_avg;
+  g_edges = 1;
+  test_drop();
+  g_edges = 0;
+  k64_printf("[91] drop step us: edges off %u / on %u\n", a0, step_us_avg);
+  test_ridge();
+  test_capridge();
+  bench_query();
   return ok;
 }
 

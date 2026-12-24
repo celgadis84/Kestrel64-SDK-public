@@ -49,6 +49,10 @@ typedef struct {
 // K64_KGFX_OP_RAWRUN command followed by its n raw slots (one RSP dispatch per patch). Such a blob needs a libk64 whose
 // kgfx has the RAWRUN piece (K64_KGFX_RAWRUN): k64_world_load / k64_world_load_rom refuse it otherwise.
 #define K64_WORLD_HDR_RAWRUN 2
+// Header flag (baker `--lm-duo`): lightmapped materials use no palettes, so base + page share the 4 KB of TMEM. Page =
+// RGBA16 at lm_tmem, base = I4 (two tones) or RGBA16 at base_tmem (0x800); the 16 bytes before each such base blob are
+// {u32 lo, u32 hi, 0, 0} (RGBA8). Combiner: lo + texel * (hi - lo), then * lightmap (lm_env is not used: the x2 is baked).
+#define K64_WORLD_HDR_DUO 4
 // Per draw: the box of its vertices in units of 2^k lattice steps from its sector's origin (lo rounded down, hi up; the
 // VTX loads hold lattice steps: world = origin + v * scale) and, when all its triangles face one way, the palette index of
 // that normal (front side; 0 = several facings). k64_world_draw skips a draw whose box is outside the view frustum, or
@@ -95,7 +99,8 @@ typedef struct {
   u32 *rdp_n;                             // per material: words used
   const u64 **rdp_at;                     // per material: block drawn (its own or k64_world_mat_use's)
   u32 *at_n;                              // per material: words of that block
-  k64_mtxfx_t *mtx[4];                    // per sector: sets rotated by every view (two views per frame fit while the RSP reads older ones)
+  k64_mtxfx_t *mtx[8];                    // per sector: sets rotated by every view (the RSP reads older ones): nsets in use, see k64_world_views
+  u32 nsets;
   u8 *vis;                                // per sector: drawn this frame
   const float *lift;                      // per sector: moved up by this much (NULL: none; movers)
   u32 cur;
@@ -131,12 +136,19 @@ typedef struct {
   k64_frustum_t fr;                       // frustum of the last view (world space)
   k64_vec3_t eye;                         // eye of the last view
   u16 nboxcull, nfacecull;                // draws skipped by the last draw: box outside the frustum / facing away
+  bool sort_near;                         // opaque materials nearest first, by where they were at the last draw: what the near
+                                          // ones hide fails Z and is not written (RDP); the picture is the same. Default off
+  float *mkey;                            // sort_near scratch: per material its distance key, then the order (u16)
   u16 *dsel;                              // k64_world_draw scratch: the drawn draws of one material
   float *spl;                             // per sector (DBOX): its frustum planes and the eye in box units at the last view (28 floats)
 } k64_world_t;
 
 // Kgfx list words k64_world_draw needs at most.
 #define K64_WORLD_LIST_WORDS(w) ((2 + ((w)->lmh ? 2 : 0)) * (w)->hdr->ndraws + 5 * (w)->hdr->nmats)
+
+// Views of this world drawn per frame at most (split screen, reflections): 1 or 2 need nothing, 3 or 4 allocate matrix sets and
+// keep streamed sublists longer. Call after loading. False: no memory (the world stays usable with 2).
+bool k64_world_views(k64_world_t *w, u32 per_frame);
 
 // Default state of worlds: like k64_model_matmode_default without lighting: the vertex colours
 // carry the light baked into the scene.

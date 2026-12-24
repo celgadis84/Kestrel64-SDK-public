@@ -12,7 +12,8 @@
 OUTPUT_ARCH(mips)
 ENTRY(_start)
 
-K64_STACK_SIZE = DEFINED(K64_STACK_SIZE) ? K64_STACK_SIZE : 0x10000;
+/* the app's --defsym=K64_STACK_SIZE=... wins: a script assignment to the same name would override the defsym in lld, so the default goes in its own symbol */
+__k64_stack_size = DEFINED(K64_STACK_SIZE) ? K64_STACK_SIZE : 0x10000;
 K64_BANK0_END  = 0x80100000;
 /* an app may align the start of .rodata (--defsym=K64_RODATA_ALIGN=0x2000, plus
    K64_RODATA_PHASE past it), of .bss (K64_BSS_ALIGN) and of the heap (K64_HEAP_ALIGN) so a
@@ -59,7 +60,7 @@ SECTIONS
   /* an app may lower the top (--defsym=K64_STACK_TOP=...) to put its hot frames on D-cache
      lines its hot data does not use: the cache is direct-mapped, 8 KiB */
   __stack_top = DEFINED(K64_STACK_TOP) ? K64_STACK_TOP : K64_BANK0_END;
-  __stack_bottom = __stack_top - K64_STACK_SIZE;
+  __stack_bottom = __stack_top - __k64_stack_size;
   ASSERT(__heap0_start <= __stack_bottom, "bank 0 overflow: code+data+bss collide with the stack")
 
   /* ROM-only payload: VMA = PI address, LMA follows the resident image. */

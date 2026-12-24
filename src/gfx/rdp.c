@@ -51,6 +51,18 @@ void k64_rdp_init_at(void *mem) {
 static inline bool dp_done(void) { return (MI_INTR & MI_INTR_DP) || k64_dp_irq; }
 static inline void dp_ack(void) { k64_dp_irq = 0; MI_MODE = MI_MODE_CLR_DP; }
 
+// Waits out a SYNC_FULL nobody waited for (start_wait): the RDP idle in DPC_STATUS AND its DP interrupt
+// visible. The status can read idle a little before MI_INTR_DP rises; acknowledging in
+// that window left the interrupt to rise afterwards, stale: the next wait_dp / wait_idle returned at
+// once, with the new SYNC_FULL still running, cleared start_wait and queued DPC_START / END behind
+// it (hangs the RDP: "sync_full never done"). Bounded (2 ms) only so a SYNC_FULL whose interrupt
+// was consumed elsewhere cannot hang; a normal one rises within microseconds.
+static void sync_wait_done(u32 mask) {
+  while (DPC_STATUS & mask) {}
+  u32 t = k64_count();
+  while (!dp_done() && k64_count() - t < K64_COUNT_HZ / 500) {}
+}
+
 void k64_rdp_flush(void) {
   u64 *a = k64_rdp.sent, *b = k64_rdp.cur;
   if (a == b) return;
@@ -59,7 +71,7 @@ void k64_rdp_flush(void) {
   // A SYNC_FULL still running must finish before any DPC_START / DPC_END: the RDP hangs when
   // a transfer is queued or extended during one.
   if (start_wait) {
-    while (DPC_STATUS & start_wait) {}
+    sync_wait_done(start_wait);
     start_wait = 0;
     // That SYNC_FULL (the RSP's, or the one of k64_rdp_finish) is done and raised MI_INTR_DP,
     // which nobody acknowledges: left set, wait_dp / k64_rdp_finished would return at once
@@ -202,7 +214,7 @@ void k64_rdp_exec(const void *cmds, u32 words) {
   // Close the current block (flush + wait for its START to be taken) and move to the next:
   // the ring goes on there with a fresh DPC_START queued behind this transfer.
   k64_rdp_overflow();
-  if (start_wait) { while (DPC_STATUS & start_wait) {} start_wait = 0; }
+  if (start_wait) { sync_wait_done(start_wait); start_wait = 0; }
   while (DPC_STATUS & DPC_ST_START_VALID) {}
   exec_a = K64_PHYS(cmds);
   exec_b = exec_a + words * 8;
@@ -286,6 +298,7 @@ void k64_rdp_wait_idle(void) {
         k64_panic("rdp: sync_full never done\nDPC %08x %08x %08x st %04x",
                   (unsigned)DPC_START, (unsigned)DPC_END, (unsigned)DPC_CURRENT,
                   (unsigned)DPC_STATUS);
+    sync_wait_done(0);                                // its DP interrupt may rise just after the status drops
     dp_ack();
     start_wait = 0;
     k64_rdp_overflow();

@@ -30,7 +30,7 @@ static inline s32 sin15(u32 a) {                     // a: turns / 65536 (any u3
 
 static inline float a_sin(float a) { return k64_sinf(a * TURN_RAD); }
 
-void k64_bul_reset_stats(k64_bul_t *p) { p->hits = p->grazes = p->culled = p->spawned = p->dropped = 0; }
+void k64_bul_reset_stats(k64_bul_t *p) { p->hits = p->grazes = p->culled = p->spawned = p->dropped = p->hits2 = p->grazes2 = 0; }
 
 void k64_bul_reset(k64_bul_t *p) {
   p->n = 0; p->set[0].n = 0; p->set[1].n = 0;
@@ -55,6 +55,7 @@ void k64_bul_init(k64_bul_t *p, const k64_bul_pat_t *pats, float x0, float y0, f
   p->tx = (x0 + x1) * 0.5f; p->ty = y1;
   p->tick = 0; p->dt = 1.f / 60.f;
   p->hx = p->hy = 0; p->hr8 = p->gr8 = 0; p->hg = 0; p->hlim = 0;
+  p->hx2 = p->hy2 = 0; p->hr82 = p->gr82 = 0; p->hg2 = 0; p->hlim2 = 0; p->tgt2 = 0; p->tx2 = p->ty2 = 0.f;
   for (s32 i = 0; i < 32; i++) {
     s32 c = i - 8;                                    // Q16 >> 21 = 32 px cells
     s32 cx = c < 0 ? 0 : c >= K64_BUL_GRID_W ? K64_BUL_GRID_W - 1 : c;
@@ -96,6 +97,15 @@ void k64_bul_set_hitbox(k64_bul_t *p, float x, float y, float r, float graze_r) 
   p->hg = fx(m); p->hlim = (u32)p->hg * 2u;
 }
 
+void k64_bul_set_target2(k64_bul_t *p, float x, float y, bool on) { p->tx2 = x; p->ty2 = y; p->tgt2 = on; }
+void k64_bul_set_hitbox2(k64_bul_t *p, float x, float y, float r, float graze_r) {
+  p->hx2 = fx(x); p->hy2 = fx(y);
+  if (r < 0.f) { p->hr82 = p->gr82 = 0; p->hg2 = 0; p->hlim2 = 0; return; }
+  p->hr82 = (u32)(r * 256.f); p->gr82 = (u32)(graze_r * 256.f);
+  float m = (r > graze_r ? r : graze_r) + 8.f;
+  p->hg2 = fx(m); p->hlim2 = (u32)p->hg2 * 2u;
+}
+
 void k64_bul_group_move(k64_bul_t *p, u32 g, float x, float y) {
   if (g >= K64_BUL_GROUPS) return;
   p->grp[g].x = x; p->grp[g].y = y; p->grp[g].on = true;
@@ -131,7 +141,12 @@ bool k64_bul_add(k64_bul_t *p, float x, float y, u16 angle, float speed, u8 type
 
 // Angle (turns / 65536, float) from (x, y) to the target.
 static float aim_angle(const k64_bul_t *p, float x, float y) {
-  float a = k64_atan2f(p->tx - x, p->ty - y) * (1.f / TURN_RAD);
+  float tx = p->tx, ty = p->ty;
+  if (p->tgt2) {                                      // coop: the nearer ship
+    float d1 = (tx - x) * (tx - x) + (ty - y) * (ty - y), d2 = (p->tx2 - x) * (p->tx2 - x) + (p->ty2 - y) * (p->ty2 - y);
+    if (d2 < d1) tx = p->tx2, ty = p->ty2;
+  }
+  float a = k64_atan2f(tx - x, ty - y) * (1.f / TURN_RAD);
   return a;
 }
 
@@ -296,7 +311,9 @@ static void update_hostile(k64_bul_t *p, u32 nt) {
   u32 n = set->n;
   const s32 cx0 = p->cx0, cy0 = p->cy0, hx = p->hx, hy = p->hy, hg = p->hg;
   const u32 cw = p->cw, ch = p->ch, hlim = p->hlim;
-  u32 culled = 0, hits = 0, grazes = 0;
+  const s32 hx2 = p->hx2, hy2 = p->hy2, hg2 = p->hg2;
+  const u32 hlim2 = p->hlim2;
+  u32 culled = 0, hits = 0, grazes = 0, hits2 = 0, grazes2 = 0;
   u32 i = 0;
   while (i < n) {
     k64_bul_rec_t *b = &a[i];
@@ -308,6 +325,18 @@ static void update_hostile(k64_bul_t *p, u32 nt) {
       culled += out;
       a[i] = a[--n];                                   // the swapped-in bullet is not moved yet: same index again
       continue;
+    }
+    if (hlim2) {                                       // coop: second ship's hitbox
+      s32 ex = x - hx2, ey = y - hy2;
+      if ((u32)(ex + hg2) < hlim2 && (u32)(ey + hg2) < hlim2) {
+        s32 ex8 = ex >> 8, ey8 = ey >> 8;
+        u32 e2 = (u32)(ex8 * ex8 + ey8 * ey8);
+        u32 r8 = p->rad8[b->type];
+        u32 rr = p->hr82 + r8;
+        if (e2 < rr * rr) { hits2++; a[i] = a[--n]; continue; }
+        u32 gg = p->gr82 + r8;
+        if (e2 < gg * gg && !(b->flags & 2u)) { b->flags |= 2u; grazes2++; }
+      }
     }
     s32 dx = x - hx, dy = y - hy;
     if ((u32)(dx + hg) < hlim && (u32)(dy + hg) < hlim) {
@@ -324,6 +353,7 @@ static void update_hostile(k64_bul_t *p, u32 nt) {
   }
   set->n = n;
   p->culled += culled; p->hits += hits; p->grazes += grazes;
+  p->hits2 += hits2; p->grazes2 += grazes2;
 }
 
 static void update_player(k64_bul_t *p, u32 nt) {

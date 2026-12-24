@@ -29,7 +29,7 @@ int main(void) {
   k64_viewport_set(&vp, 320, 240);
   if (!load(&worlds[0], room_lm, room_lm_end)) k64_panic("110: bad lightmap world");
   if (!load(&worlds[1], room_flat, room_flat_end)) k64_panic("110: bad flat world");
-  worlds[0].lm_env = 0xFF;   // x2 overbright: (lightmap * base) * 2
+  worlds[0].lm_env = ~0u;   // x2 overbright: (lightmap * base) * 2
   k64_world_lm_apply(&worlds[0]);
   u32 mode = 0, frame = 0, t3d = 0;
   float th = 0.6f;

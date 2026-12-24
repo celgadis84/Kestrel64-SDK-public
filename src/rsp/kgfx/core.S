@@ -24,8 +24,14 @@ START:
 .endif
     sw      outptr, RING_PUB($zero)     // XBUS off (state 0), nothing published (runtime.S)
 .endif
+.ifdef CMD2
+    .assert CMDBUF == 0x800, "CMD2: CMD_FLIP assumes CMDBUF at 0x800"
+    li      cmdcur, CMDBUF + CMD_HALF   // empty, depth 0: the first half
+    li      cmdend, CMDBUF + CMD_HALF
+.else
     li      cmdcur, CMDBUF
     li      cmdend, CMDBUF
+.endif
 
 // Command dispatch. Handlers are entered with w0 / w1 loaded and cmdcur past the command,
 // and return with j cmd_next.
@@ -34,6 +40,15 @@ cmd_next:
     lw      w0, 0(cmdcur)               // both reloaded at cmd_have after a refill
     bne     cmdcur, cmdend, cmd_have_w1
     lw      w1, 4(cmdcur)               // (3-cycle load latency: w0 is ready for the srl)
+.ifdef CMD2
+// CMD2: cmdend is always the end of the buffer of the current call depth (CALL / RET flip it)
+    addiu   dmem, cmdend, -CMD_HALF
+    move    dram, cmdptr
+    jal     dma_read
+    li      dlen, CMD_HALF - 1
+    addiu   cmdptr, cmdptr, CMD_HALF
+    addiu   cmdcur, cmdend, -CMD_HALF
+.else
     li      dmem, CMDBUF
     move    dram, cmdptr
     jal     dma_read
@@ -41,6 +56,7 @@ cmd_next:
     addiu   cmdptr, cmdptr, CMDBUF_SIZE
     li      cmdcur, CMDBUF
     li      cmdend, CMDBUF + CMDBUF_SIZE
+.endif
 cmd_have:
     lw      w0, 0(cmdcur)
     lw      w1, 4(cmdcur)
@@ -101,8 +117,18 @@ rr_have:
     bnez    $t3, rr_loop
     addiu   outptr, outptr, 8
     j       cmd_tri_next
-    nop
+.ifndef SUBREJ                          // SUBREJ needs the IMEM: the delay slot then runs rr_fill's first
+    nop                                 // write of dmem ($a2 = p2), dead: every command reloads it
+.endif
 rr_fill:
+.ifdef CMD2
+    addiu   dmem, cmdend, -CMD_HALF
+    move    dram, cmdptr
+    jal     dma_read
+    li      dlen, CMD_HALF - 1
+    addiu   cmdptr, cmdptr, CMD_HALF
+    addiu   cmdcur, cmdend, -CMD_HALF
+.else
     li      dmem, CMDBUF
     move    dram, cmdptr
     jal     dma_read
@@ -110,6 +136,7 @@ rr_fill:
     addiu   cmdptr, cmdptr, CMDBUF_SIZE
     li      cmdcur, CMDBUF
     li      cmdend, CMDBUF + CMDBUF_SIZE
+.endif
     j       rr_have
     ldv     vtmp[0], 0(cmdcur)
 .endif
@@ -179,10 +206,25 @@ cmd_call:
     sltiu   $t2, $t1, 12                // a fourth level would overwrite RETSP: ignored, STATUS set
     beqz    $t2, stk_bad
     subu    ret, cmdend, cmdcur
+.ifdef CMD2
+// The entry keeps the bytes still buffered in bits 31..24 (b <= 120; DMA ignores those bits): RET
+// resumes them from the caller's buffer, which the callee (the other depth parity) leaves alone.
+// The callee's buffer is the one the caller's caller resumes into: its b goes to 0 (refetch).
+    subu    $t2, cmdptr, ret
+    sw      $t2, RETSTK($t1)
+    sb      ret, RETSTK($t1)            // big endian: bits 31..24
+    beqz    $t1, call_d0
+    addiu   $t1, $t1, 4
+    sb      $zero, RETSTK - 8($t1)
+call_d0:
+    sw      $t1, RETSP($zero)
+    xori    cmdend, cmdend, CMD_FLIP    // the callee fills the other buffer
+.else
     subu    ret, cmdptr, ret
     sw      ret, RETSTK($t1)
     addiu   $t1, $t1, 4
     sw      $t1, RETSP($zero)
+.endif
     .undef ret
 call_col:
 .ifndef VTX12
@@ -210,8 +252,19 @@ cmd_ret:
     beqz    $t1, stk_bad
     addiu   $t1, $t1, -4
     lw      cmdptr, RETSTK($t1)
+.ifdef CMD2
+    sw      $t1, RETSP($zero)
+    xori    cmdend, cmdend, CMD_FLIP    // back to the caller's buffer
+    srl     $t2, cmdptr, 24             // b: bytes of it still buffered, 0: refetch
+    sll     cmdptr, cmdptr, 8
+    srl     cmdptr, cmdptr, 8
+    addu    cmdptr, cmdptr, $t2         // the caller's fetch pointer
+    j       cmd_next
+    subu    cmdcur, cmdend, $t2
+.else
     j       refetch
     sw      $t1, RETSP($zero)
+.endif
 
 // VIEWPORT: w1 = RDRAM address of 32 bytes (scale[8], trans[8]). Resident: tiny3d-style lists
 // send one per list. w0 bits 23..16 = 5: a sprite batch (SPRITES overlay); other non-zero:

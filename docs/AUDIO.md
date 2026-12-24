@@ -545,3 +545,144 @@ mixer's AUDIO path pays one extra branch. A bit-exact C model of the RSP arithme
 from `k64_reverb_process` by rounding inside the filters (matrix coefficients in Q15).
 Constraints: frames multiple of 8; aux, out and the echo memory 8-byte aligned; echo delay
 >= 64 frames; one path per `k64_reverb_t` (call `k64_reverb_clear` when switching).
+
+## Mixer list build on the CPU: where the time goes (2026-12-15)
+
+The mix and the VADPCM decode already run on the RSP (overlays `AUDIO` / `ADPCM` above). What the CPU
+pays per mix is only the record list build (`k64_mixer_build` -> `build_whole`). Measured in the
+engine (plat3d, `K64E_AUDIO_PROF_LEVEL=2`, 9 voices of which 8 ADPCM, 532 frames, 5 blocks, ~64 records,
+kestrel64 without cache cost): build ~121 us = scan ~6, decode records ~26, mix records ~90, writeback ~2
+(the mix records are ~2 us each, ~50 of them; no voice ramps in the engine sfx).
+Tried: block-major build writing each record in its final place with D$ create-dirty (no scratch copy
+and interleave): 133 us, slower (the per-block reload of voice state costs more than the 16-byte copy
+it removes); with or without the create-dirty op the same. Reverted.
+
+Then (same day, same bench): the time was instructions, not memory (kestrel64 runs ~1 instruction per
+cycle here: 10000 iterations of a 4-instruction loop = 447 us), so the build was made to do less work:
+- `build_whole` sorts voices first: a voice with no ramp whose position stays before its end / loop
+  wrap over the whole list (one multiply to check) has exactly one record per block, written straight
+  into its slot of the final list by `direct_records` (an add and a few shifts per block, plain 32-bit
+  stores: GCC's store merging into `sd` added shifts, turned off there). Only the other voices (a ramp,
+  a stop or a wrap inside the list: ~1 per list) still go through the tail + copy; the interleave pass
+  is gone (slots are prefix sums per block).
+- `adpcm_records` keeps the decoder fields in locals (the u32 record stores aliased them, so every
+  field was reloaded per record) and computes the RDRAM addresses once.
+Same records and voice / decoder state as before, checked bit for bit: a CPU-only A/B in demo 11
+(4000 random lists, 1794 whole-list builds, 214620 records, voices / ramps / one-shots / loops / both
+ADPCM samples, old builder vs new on copies of the state: 0 mismatches), and demo 11's RSP == CPU
+reference still 0 bad. The RSP work is unchanged (rsp avg 427 / max ~1100 us per mix, as before).
+Engine plat3d level 2 (9 voices, 532 frames): build avg 52 -> 39 us, max 122 -> 82-85 us; whole audio
+CPU per mix avg 71 -> 58, max 155 -> 114-116 us (music tick 23 of it). Still above the 80 us goal: what
+is left is one record per voice per block (45 at 9 voices) plus ~18 decode records; fewer records
+needs the overlay change above (a record covering several blocks, the RSP deriving each block's source
+address and fraction from `step`), not started.
+
+Follow-up (same day): where the remaining 114-116 us go, and what was ruled out.
+- Music: the engine opens its stream with `K64_STREAM_RSP`, so the chunk decode already runs on the
+  `ADPCM` overlay. A timed wrapper around every CPU `k64_adpcm_decode` in `stream.c` counted 0 calls
+  in steady state (120 mixes); the CPU profile hit came from the blocking prefill / seek at start.
+  Nothing to move. The music tick (avg 13, max 23 us) is the chunk bookkeeping (DMA, `rsp_queue`).
+- The engine always takes `build_whole` (120 / 120 mixes, no fall back to the block by block build).
+  Split of the worst build (81 us, 9 voices all direct, 18 decode records, 70 records): scan + decode
+  records 34, the non-direct tail 7, slots + `direct_records` + copies 35, BLOCK/END 1, writeback 2.
+  `direct_records` is ~30 instructions per record (objdump); reading the whole record buffer and the
+  voices first (warm D$) did not shorten any phase, so it is instruction count, not misses.
+- Decode records cannot be merged: the overlay takes at most 16 frames (one group) per record.
+So the 80 us goal needs fewer records, i.e. the overlay change above (a voice table in DMEM and the RSP
+looping blocks x voices, deriving each block's source and fraction from `step`). It needs DMEM for the
+table (OUTB, SRCBUF, AUDTMP and SEGBUF fill 0x100-0x7FF today) and IMEM in the overlay slot: not done.
+
+## Persistent voices: MIXPV (2026-12-15)
+
+The RSP now walks the direct voices itself: one record per voice per list instead of one per voice
+per block (`K64_MIXER_PV`, default 1 in `mixer.c`; 0 builds the old `direct_records` path).
+- `build_whole` writes each direct voice (no ramp, no end or wrap inside the list) once, at its
+  block-0 position, into a table placed after the list's END (`pv_record`: count1 = 127, DMA
+  length code for the worst block). Every block starts with a MIXPV record (src = 4):
+  w1 = table, w2 = block << 16 | voices << 8 | frames - 1, w3 = `pv_work` (RDRAM, never touched by
+  the CPU after one invalidate). The other voices (ramp, stop or wrap inside the list) keep their
+  per-block records after the MIXPV record.
+- The `AUDIO` overlay, on MIXPV: reads the table (block 0) or `pv_work` (later blocks) in 128-byte
+  chunks into SEGBUF, mixes each voice through the ordinary record path with count1 = frames - 1,
+  then advances it in place (`frac += 128 * step`, `src += 2 * carry`; scalar only, the RSP has no
+  scalar multiply so 128 * step is a shift), writes the chunk to `pv_work` and finally re-reads the
+  list chunk it left. The list itself is never written, so `k64_mixer_run_cpu` runs it again: it
+  copies the table to a local array at block 0 and advances that the same way.
+- Registers: $s6 / $s7 (table read / write pointers), $a0 (voices left, frames), $a1 (list read
+  pointer to resume, 0 outside MIXPV). DMEM unchanged (the table goes through SEGBUF). Overlay
+  856 -> 1088 bytes (the slot holds 1144).
+- Order inside a block: table voices first, then the per-block ones. The sum is the same unless a
+  partial sum saturates (clamp per record): only then can the output differ from the old order.
+
+Validation: demo 11 gets a second, silent mixer on long loops (6 voices + a ramp, a one-shot that
+stops inside a list, a 2048-sample loop at step ~4 that wraps) that always takes the whole-list
+build: every buffer RSP == CPU reference AND == the block by block build of the same voices
+(`k64_mixer_build_ex` on a copy, output and voice idx / frac / volumes): 3769 lists with MIXPV,
+0 differences; the original demo mixer still 3840 / 3840 ok.
+
+Engine plat3d level 2 (paired runs, same build, PV 0 vs 1, 6 windows of 120 mixes, ~535 stress
+mixes with the same nf / voices in both):
+
+| | PV 0 | PV 1 |
+|---|---|---|
+| build avg (stress mixes, nf < 600) | 62.9 us | 51.2 us |
+| build avg (nf 600-1100 / 1100-2000) | 97 / 106 | 79 / 85 |
+| build max per window | 130-169 | 111-151 |
+| audio CPU avg / max per window | 65-75 / 167-220 | 61-70 / 144-205 |
+| RSP avg per mix | 468-611 | 480-623 (+2-3 %) |
+| RSP max per mix | 1700-2303 | 1722-2334 |
+
+What is left of the build (probe, worst mixes): ADPCM decode records 25-46 us (15-39 records,
+capped at 16 frames each by the `ADPCM` overlay), and the non-direct voices: in plat3d 1-5 voices
+per list wrap or stop inside it (short looped sfx: 452 wraps and 329 stops in 1199 lists, no ramps)
+and they still cost one or two records per block. The worst builds are the catch-up mixes with
+nf 1000-1600 frames (8-13 blocks). Next steps for the 80 us goal: wrap handling in the table
+(the RSP subtracting the loop length when the position passes `len`, splitting the block), and
+decode records of more than one group.
+
+### Block ranges and multi-group decode (2026-12-15, second pass)
+
+- **Table entries over block ranges.** An entry is a voice over a run of whole blocks with no end
+  or wrap in them. The table is in chunks of 8 records: 7 entries, then a header record with
+  (first block, last block) per entry, 2 bytes each. The overlay reads the header byte pair of
+  the entry (`SEGBUF + 112 + (aptr - SEGBUF) / 8`) and skips an entry outside its blocks: not
+  mixed, not advanced. A voice that wraps or stops inside the list (short looped sfx, an ADPCM
+  ring wrap, a one-shot end) has one entry per run, and ordinary records only in the block where
+  it wraps or stops. The run is found by adds (a block is in it while
+  `frames_to_its_end * step < ((lim - idx) << 16) - frac`), not per-block records.
+  Overlay 1088 -> 1136 bytes (slot 1144). Same position arithmetic as the per-block records, so
+  the same output.
+- **Decode records of several groups.** The `ADPCM` overlay loops over a record in passes of 16
+  frames (input +144 bytes, output +512 bytes per pass, the state kept in ADST); w1's frame
+  field allows 256 frames (16 groups). The mirror copy is of the record's first frame, the state
+  stored in the out slot is the one after its last frame. `adpcm_records` merges the groups of
+  one input run (no loop jump, no ring wrap) into one record, and takes whole groups up to the
+  ring's end / the sample's end / `need` in O(1) (one record write instead of a loop per group).
+  The intermediate slots are no longer written: a list starts at the group after the previous
+  list's last one, whose slot is written. Overlay 672 -> 736 bytes.
+
+Validation (demo 11's whole-list check, now with two ADPCM voices too, a one-shot and a looped
+one at steps 2-2.5 so a list decodes several groups, on copies of their decoders): RSP == CPU
+reference and == the block by block build (output, voice and decoder state of playing voices)
+on 1625 lists of 3392, 3258 decode records of 17-256 frames, 0 differences; demo mixer 3392 /
+3392 ok. (A one-shot ADPCM voice that has ended keeps a different `dec` in the two builds: the
+whole-list build asks for the groups up to the list's end; nothing reads it.)
+
+plat3d level 2, base c1dbed7e (`aud4_base_c1dbed7e.txt`) vs this pass, unpaired (the faster
+build changes the frame timing, so the mixes are not the same after a few seconds):
+
+| | base | block ranges + multi-group |
+|---|---|---|
+| build avg / max, nf < 600 | 53.4 / 89 us | 46.2 / 82 us |
+| build avg / max, nf 600-1100 | 69.6 / 124 | 57.1 / 105 |
+| build avg / max, nf 1100-2000 | 99.0 / 154 | 66.2 / 97 |
+| audio CPU per mix, avg of 30 windows | 59.0 | 55.0 |
+| audio CPU per mix, window maxima (median / max) | 169 / 259 | 129 / 162 |
+| RSP per mix, window averages (median) | 495 | 498 (+0.6 %) |
+
+Still above 80 us at the peak. What is left in the worst builds (nf 900-1500, 7-10 voices,
+probe): decode records 16-28 us (7-12 records), voices 28-53 us (a table voice ~1.7 us, a voice
+that wraps or stops inside the list ~6.5 us, of which ~1 us per block it wraps in), list layout
+26-37 us (slots, BLOCK + MIXPV records per block, copies), scan 6, writeback 2; plus the music
+tick (up to 44 us) in the audio CPU time. The divides are not it (37 cycles each; replacing the
+run's divide by adds changed nothing measurable).

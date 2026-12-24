@@ -83,7 +83,7 @@ const REGIONS = {
   // particle pair head, sprite emit.
   msmp:  {start: 'ms_mp', endAfter: /bnez\s+\$t3,\s*ms_mp/, exits: {}, tailLikely: true, loop: true},
   pl:    {start: 'pl_loop', endAfter: /bnez\s+pcnt,\s*pl_loop/, exits: {}, tailLikely: true, loop: true},
-  agrp:  {start: 'aud_gather', endAfter: /bnez\s+agrp,\s*aud_group/, exits: {}, tailLikely: true},
+  agrp:  {start: 'aud_gather', endAfter: /bgtz\s+agrp,\s*aud_gather/, exits: {}, tailLikely: true, loop: true},
   adfrm: {start: 'ad_frame', endAfter: /bnez\s+adfrm,\s*ad_frame/, exits: {}, tailLikely: true, loop: true},
   ppair: {start: 'part_room', endAfter: /beqz\s+\$at,\s*part_pair/, exits: {}, tailLikely: true, loop: true},
   // k2d.S: a pass's vector part (transpose in, TEXRECT math, transpose out) up to the copy-out's
@@ -116,6 +116,12 @@ const args = process.argv.slice(2);
 const [srcPath, regName, msStr] = args;
 const writeIdx = args.indexOf('--write');
 const outPath = writeIdx >= 0 ? args[writeIdx + 1] : null;
+// --iters N: a fixed number of search steps instead of the time budget (deterministic output,
+// for build-time use by tools/kgfx_sched.py); --keep-equal: emit the original order unless the
+// best one is strictly cheaper.
+const itersIdx = args.indexOf('--iters');
+const itersMax = itersIdx >= 0 ? parseInt(args[itersIdx + 1]) : 0;
+const keepEqual = args.includes('--keep-equal');
 const seedIdx = args.indexOf('--seed');
 let seed = seedIdx >= 0 ? parseInt(args[seedIdx + 1]) : 12345;
 const rand = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x80000000; };
@@ -414,8 +420,11 @@ let cur = ops.slice(), cc = c0, best = cur.slice(), bc = c0;
 const ms = parseInt(msStr || '5000');
 const tEnd = Date.now() + ms;
 let it = 0, acc = 0;
-while (Date.now() < tEnd) {
+const more = () => itersMax ? it < itersMax : Date.now() < tEnd;
+const progress = () => itersMax ? 1 - it / itersMax : (tEnd - Date.now()) / ms;
+while (more()) {
   for (let rep = 0; rep < 200; rep++) {
+    if (itersMax && it >= itersMax) break;
     it++;
     const i = Math.floor(rand() * N);
     const span = rand() < 0.7 ? 6 : 24;
@@ -424,7 +433,7 @@ while (Date.now() < tEnd) {
     const cand = cur.slice(); const [x] = cand.splice(i, 1); cand.splice(t, 0, x);
     if (!valid(cand)) continue;
     const c = cost(cand);
-    const frac = (tEnd - Date.now()) / ms;
+    const frac = progress();
     const T = 0.05 + 1.5 * Math.max(0, frac);
     if (c <= cc || rand() < Math.exp(-(c - cc) / T)) {
       cur = cand; cc = c; acc++;
@@ -432,6 +441,7 @@ while (Date.now() < tEnd) {
     }
   }
 }
+if (keepEqual && !(bc < c0)) best = ops.slice();
 const p0 = costParts(ops), p1 = costParts(best);
 console.log(`region ${regName}: ${N} ops + ${tail.length} tail, cycles ${p0[0]} -> ${p1[0]}, exit-weighted ${p0[1].toFixed(1)} -> ${p1[1].toFixed(1)}  (iters ${it}, accepted ${acc})`);
 

@@ -5,6 +5,7 @@
 #include "timer.h"
 #include "debug.h"
 #include "usb.h"
+#include "net.h"
 #include "mem.h"
 #include "vi.h"
 #include "pi.h"

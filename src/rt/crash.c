@@ -84,6 +84,7 @@ static void sym_fmt(u32 pc, char *out, u32 size) {
 extern const u8 __k64_vm_start[] __attribute__((weak)), __k64_vm_end[] __attribute__((weak));
 extern u32 k64_vm_base __attribute__((weak)), k64_vm_units __attribute__((weak));
 extern u32 *k64_vm_table __attribute__((weak));
+extern u32 k64_vm_code4k __attribute__((weak));
 #define VM_UNIT 0x2000u
 
 // KSEG0 address holding the code word at a (a itself outside the paged range), 0 if paged out.
@@ -91,11 +92,12 @@ static u32 code_addr(u32 a) {
   if (a >= (u32)__text_start && a < (u32)__text_end) return a;
   if (!&k64_vm_table || !k64_vm_table || !__k64_vm_start || a < (u32)__k64_vm_start || a >= (u32)__k64_vm_end)
     return 0;
-  u32 unit = (a - k64_vm_base) / VM_UNIT;
+  u32 size = &k64_vm_code4k && k64_vm_code4k ? 0x1000u : VM_UNIT;
+  u32 unit = (a - k64_vm_base) / size;
   if (unit >= k64_vm_units) return 0;
   u32 lo = k64_vm_table[unit] & 0x00FFFFFFu;   // EntryLo0 (top byte: referenced flag)
   if (!(lo & 2u)) return 0;                     // V clear: not resident
-  return 0x80000000u + ((lo >> 6) << 12) + (a & (VM_UNIT - 1));
+  return 0x80000000u + ((lo >> 6) << 12) + (a & (size - 1));
 }
 static bool in_text(u32 a) { return !(a & 3) && code_addr(a) != 0; }
 static u32 code_word(u32 a) { return *(const u32 *)code_addr(a); }

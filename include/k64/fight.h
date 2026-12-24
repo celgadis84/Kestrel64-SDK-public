@@ -79,6 +79,7 @@ enum {
   K64_FFF_SETVY = 4,     // entering the frame sets the vertical speed to `vy` (leaves the ground)
   K64_FFF_NOTHROW = 8,   // cannot be thrown
   K64_FFF_KNOCK = 16,    // a hit from this frame knocks down (the last hit of a multi-hit move)
+  K64_FFF_NOCANCEL = 32, // the move cannot cancel while this frame shows (closes the cancel window; none flagged = open until the end)
 };
 enum { K64_FEV_NONE = 0, K64_FEV_SHOT = 1, K64_FEV_RELEASE = 2, K64_FEV_USER = 3 };   // frame events (>= USER: free, reported)
 typedef struct {

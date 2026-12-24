@@ -49,6 +49,8 @@ packet the left channel's VADPCM frames followed by the right's (the same count,
 and max audio frames are per channel; the padding to 16 comes after both); the audio FNV-1a
 covers the left samples then the right ones.
 """
+import collections
+import concurrent.futures
 import argparse, os, struct, sys, wave
 import numpy as np
 import k64adpcm
@@ -549,6 +551,16 @@ def decode_file(path, outdir=None):
     print("k64vid: decoded %d frames, %d crc mismatches" % (nframes, bad))
     return bad
 
+def _encode_gop(rgbs, q, lam, search, half):
+    """[(bitstream, recon crc, squared error)] of one GOP (the first frame is the I frame)."""
+    out, ref = [], None
+    for f, rgb in enumerate(rgbs):
+        h, w = rgb.shape[:2]
+        src = mb_blocks(*rgb_to_yuv(rgb))
+        bits, ref = encode_frame(src, ref, q, f != 0, lam, search, half)
+        out.append((bits, fnv1a(*mb_planes(ref, h // 16, w // 16)), float(((src - ref) ** 2).sum())))
+    return out
+
 def encode(frames, nframes, fps, rate=0, pcm=None, q=8, gop=48, rd=0.85, search=12, npred=4, half=True):
     """Encode nframes RGB frames (iterable of uint8 [h, w, 3] arrays, w and h multiples of 16)
     and optional s16 audio (pcm: int array at rate Hz, [n] mono or [n, 2] stereo) into K64V file bytes.
@@ -571,18 +583,55 @@ def encode(frames, nframes, fps, rate=0, pcm=None, q=8, gop=48, rd=0.85, search=
             ccb, cfr, cdec = encode_audio(c, ends[-1], npred)
             cb += ccb
             achan.append((cfr, cdec))
-    packets, ref, sse = [], None, 0.0
+    # Every GOP starts with an I frame and depends on nothing before it: GOPs encode in parallel
+    # processes (same bytes). K64VID_JOBS=1 keeps everything in this process.
+    packets, sse = [], 0.0
+    jobs = int(os.environ.get('K64VID_JOBS') or 0) or os.cpu_count() or 1
+    jobs = min(jobs, (nframes + gop - 1) // gop)
+
+    def check(rgbs):
+        size = None
+        for f, rgb in enumerate(rgbs):
+            if f >= nframes: break
+            if size is None:
+                size = rgb.shape[:2]
+                if size[1] % 16 or size[0] % 16: raise ValueError("k64vid: frame size must be a multiple of 16")
+            elif rgb.shape[:2] != size: raise ValueError("k64vid: frame %d has a different size" % f)
+            yield rgb
+
+    def gops():
+        chunk = []
+        for rgb in check(frames):
+            chunk.append(rgb)
+            if len(chunk) == gop:
+                yield chunk
+                chunk = []
+        if chunk:
+            yield chunk
+
+    args = (q, lam, search, half)
+    def results():
+        nonlocal w, h
+        pool = concurrent.futures.ProcessPoolExecutor(jobs) if jobs > 1 else None
+        pending = collections.deque()
+        try:
+            for chunk in gops():
+                h, w = chunk[0].shape[:2]
+                if pool is None:
+                    yield from _encode_gop(chunk, *args)
+                    continue
+                pending.append(pool.submit(_encode_gop, chunk, *args))
+                if len(pending) > 2 * jobs:
+                    yield from pending.popleft().result()
+            while pending:
+                yield from pending.popleft().result()
+        finally:
+            if pool is not None:
+                pool.shutdown(cancel_futures=True)
+
     w = h = None
-    for f, rgb in enumerate(frames):
-        if f >= nframes: break
-        if w is None:
-            h, w = rgb.shape[:2]
-            if w % 16 or h % 16: raise ValueError("k64vid: frame size must be a multiple of 16")
-        elif rgb.shape[:2] != (h, w): raise ValueError("k64vid: frame %d has a different size" % f)
-        src = mb_blocks(*rgb_to_yuv(rgb))
-        bits, ref = encode_frame(src, ref, q, f % gop != 0, lam, search, half)
-        crc = fnv1a(*mb_planes(ref, h // 16, w // 16))
-        sse += float(((src - ref) ** 2).sum())
+    for f, (bits, crc, err) in enumerate(results()):
+        sse += err
         aud, naf, acrc = b'', 0, 0
         if pcm is not None:
             f0 = af_end[f - 1] if f else 0

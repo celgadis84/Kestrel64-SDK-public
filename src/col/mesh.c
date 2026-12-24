@@ -174,6 +174,18 @@ u32 k64_colmesh_query(k64_colmesh_t *m, const k64_aabb_t *box, u16 *out, u32 max
   s32 q[6];
   if (m->tbox) qbox(m, box->lo, box->hi, q);
   u32 n = 0;
+  if (m->tbox && s.x0 == s.x1 && s.z0 == s.z1) {
+    // Fast path (the usual body query: a box inside one cell): no triangle can repeat, so no stamps, and the quantised box test is the
+    // filter (its bounds are 1..2 steps wider than the triangle: a few extra candidates at the border, never a missing one; every
+    // consumer measures the real distance afterwards).
+    u32 c = (u32)(s.z0 * m->gw + s.x0), e = m->cell_start[c + 1];
+    for (u32 i = m->cell_start[c]; i < e; i++) {
+      u16 t = m->cell_tris[i];
+      if (!qover(m, t, q)) continue;
+      if (n < max) out[n++] = t;
+    }
+    return n;
+  }
   for (s32 z = s.z0; z <= s.z1; z++)
     for (s32 x = s.x0; x <= s.x1; x++) {
       u32 c = (u32)(z * m->gw + x);

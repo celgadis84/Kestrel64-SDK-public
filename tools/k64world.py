@@ -26,6 +26,7 @@ import k64model as km
 
 HDR = '>4sHHIIHHHHffffIIIIIIII'     # k64_world_hdr_t
 HDR_SIZE = 72
+HDR_DUO = 4                         # K64_WORLD_HDR_DUO (--lm-duo)
 OP_RAWRUN, HDR_RAWRUN = 0x17, 2   # K64_KGFX_OP_RAWRUN (kgfx piece RAWRUN), K64_WORLD_HDR_RAWRUN
 LM_HDR = '>IbbHHHI'                 # k64_world_lm_t (K6W2 blobs: after the header)
 LM_HDR_SIZE = 16
@@ -180,10 +181,10 @@ class PvsCtx:
         e = np.tile(targets, (len(eyes), 1))
         d = e - o
         smin, smax = np.minimum(o, e), np.maximum(o, e)
-        g0 = 0
-        for gs in self.GROUPS:
-            if g0 >= len(o):
-                break
+        g0, gi = 0, 0
+        while g0 < len(o):                  # groups 1, 2, 4 ... 256, then 256 at a time to the last segment
+            gs = self.GROUPS[min(gi, len(self.GROUPS) - 1)]
+            gi += 1
             alive = np.arange(g0, min(len(o), g0 + gs))
             g0 += gs
             for c0 in range(0, len(cells), self.CHUNK):
@@ -274,7 +275,21 @@ def build_pvs(m, secs, a, nx, nz, walk, jobs=None):
     adj = dist <= 1
     order = np.lexsort((jj, ii, dist))
     ii, jj, dist, adj = ii[order], jj[order], dist[order], adj[order]
-    todo = np.stack([ii[~adj], jj[~adj]], 1)
+    todo_m = ~adj
+    rng_max = float(getattr(a, 'pvs_range', 0) or 0)
+    if rng_max > 0:
+        # --pvs-range: sectors whose XZ boxes are more than R apart cannot see each other (the draw distance bounds the view)
+        lo = np.array([w_[:, :, [0, 2]].reshape(-1, 2).min(0) for w_ in tri_w])
+        hi = np.array([w_[:, :, [0, 2]].reshape(-1, 2).max(0) for w_ in tri_w])
+        cl = getattr(a, '_cell_lo', None)
+        if cl is not None:      # the eye can be anywhere in the sector's grid cell, not only over its triangles
+            c0 = np.array([[cl[0] + s['ix'] * a._cell, cl[1] + s['iz'] * a._cell] for s in secs])
+            lo, hi = np.minimum(lo, c0), np.maximum(hi, c0 + a._cell)
+        gap = np.maximum(0.0, np.maximum(lo[ii] - hi[jj], lo[jj] - hi[ii]))
+        far_pair = np.hypot(gap[:, 0], gap[:, 1]) > rng_max
+        todo_m = todo_m & ~far_pair
+        print('k64world: PVS range %g: %d of %d pairs beyond it' % (rng_max, int((far_pair & ~adj).sum()), int((~adj).sum())), flush=True)
+    todo = np.stack([ii[todo_m], jj[todo_m]], 1)
     jobs = jobs or int(os.environ.get('K64_PVS_JOBS', 0)) or os.cpu_count() or 1
     t0 = time.time()
     chunk = 24
@@ -363,44 +378,179 @@ def build_pvs_ref(m, secs, a, nx, nz, walk):
     return grown | grown.T
 
 
+DPVS_EYES, DPVS_RAYS = 96, 400          # per sector: eyes, rays per eye
+
+
+def area_points(P, tris, n, rng):
+    """n points spread over the triangles by area (uniform inside each)."""
+    t = P[tris]
+    ar = np.linalg.norm(np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]), axis=1) + 1e-9
+    k = rng.choice(len(t), n, p=ar / ar.sum())
+    u, v = rng.random(n), rng.random(n)
+    f = u + v > 1
+    u[f], v[f] = 1 - u[f], 1 - v[f]
+    t = t[k]
+    return t[:, 0] + (t[:, 1] - t[:, 0]) * u[:, None] + (t[:, 2] - t[:, 0]) * v[:, None]
+
+
+def walk_eyes(P, tris, n, rng, up):
+    """n eyes over the floors among tris: by area, plus one over every floor triangle (small platforms count), at heights
+    from a crouch to a jump (0.4 to 2.2 times up)."""
+    t = P[tris]
+    nr = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
+    f = tris[nr[:, 1] > 0.5 * np.maximum(np.linalg.norm(nr, axis=1), 1e-12)]
+    if not len(f):
+        f = tris
+    e = np.concatenate([area_points(P, f, n, rng), P[f].mean(1)])
+    e[:, 1] += up * rng.uniform(0.4, 2.2, len(e))
+    return e
+
+
+_RAYS = None
+
+
+def _rays_lib():
+    """tools/native/k64rays.c built once with the host C compiler (cc / gcc / clang, env K64_CC) into the build cache.
+    No compiler or a failed build is an error (the numpy path is some 50 times slower: a map bake went from ~80 s to an hour
+    without anyone noticing); K64_NUMPY_RAYS=1 allows it on purpose."""
+    global _RAYS
+    if _RAYS is not None:
+        return _RAYS or None
+    import ctypes
+    import shutil
+    import subprocess
+    import tempfile
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'native', 'k64rays.c')
+    ext = '.dll' if os.name == 'nt' else '.so'
+    out = os.path.join(tempfile.gettempdir(), 'k64rays_%d%s' % (int(os.path.getmtime(src)), ext))
+    _RAYS = False
+    if not os.path.exists(out):
+        cc = os.environ.get('K64_CC') or next((c for c in ('cc', 'gcc', 'clang', 'C:/msys64/clang64/bin/clang.exe') if shutil.which(c)), None)
+        r = subprocess.run([cc, '-O3', '-shared', '-o', out, src] + ([] if os.name == 'nt' else ['-fPIC', '-lm']),
+                           capture_output=True, text=True) if cc else None
+        if not r or r.returncode != 0:
+            if os.environ.get('K64_NUMPY_RAYS') == '1':
+                return None
+            sys.exit('k64world: cannot build tools/native/k64rays.c (%s); set K64_CC to a host C compiler (K64_NUMPY_RAYS=1: '
+                     'the numpy path, ~50x slower)' % (r.stderr.strip()[:300] if r else 'no cc / gcc / clang on PATH'))
+    try:
+        lib = ctypes.CDLL(out)
+        P = ctypes.POINTER(ctypes.c_double)
+        lib.k64_first_hits.argtypes = [P, P, ctypes.c_int, P, P, P, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+        lib.k64_any_clear.argtypes = [P, ctypes.c_int, P, ctypes.c_int, P, P, P, ctypes.c_int]
+        _RAYS = lib
+    except OSError as e:
+        if os.environ.get('K64_NUMPY_RAYS') == '1':
+            return None
+        sys.exit('k64world: cannot load %s (%s) (K64_NUMPY_RAYS=1: the numpy path, ~50x slower)' % (out, e))
+    return _RAYS
+
+
+def first_hits(o, d, v0, e1, e2):
+    """Index of the first triangle along each ray (-1 none)."""
+    lib = _rays_lib()
+    if lib is not None:
+        import ctypes
+        P = ctypes.POINTER(ctypes.c_double)
+        f32 = lambda a: np.ascontiguousarray(a, dtype=np.float64)
+        oo, dd, a, b, c = f32(o), f32(d), f32(v0), f32(e1), f32(e2)
+        res = np.empty(len(oo), np.int32)
+        lib.k64_first_hits(oo.ctypes.data_as(P), dd.ctypes.data_as(P), len(oo), a.ctypes.data_as(P), b.ctypes.data_as(P),
+                           c.ctypes.data_as(P), len(a), res.ctypes.data_as(ctypes.POINTER(ctypes.c_int)))
+        return res.astype(np.int64)
+    out = np.full(len(o), -1)
+    for k in range(0, len(o), 256):
+        o_, d_ = o[k:k + 256, None], d[k:k + 256, None]
+        p = np.cross(d_, e2[None])
+        det = (p * e1[None]).sum(-1)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            inv = 1.0 / det
+            sv = o_ - v0[None]
+            u = (sv * p).sum(-1) * inv
+            q = np.cross(sv, e1[None])
+            v = (d_ * q).sum(-1) * inv
+            t = (e2[None] * q).sum(-1) * inv
+            t = np.where((np.abs(det) > 1e-9) & (u >= 0) & (v >= 0) & (u + v <= 1) & (t > 1e-3), t, np.inf)
+        j = t.argmin(1)
+        ok = np.isfinite(t[np.arange(len(j)), j])
+        out[k:k + 256] = np.where(ok, j, -1)
+    return out
+
+
+def _dpvs_init(secs, tri_w, eyes, draws, tdraw):
+    global _DCTX
+    np.seterr(all='ignore')
+    ctx = PvsCtx(secs, tri_w)
+    _DCTX = (secs, ctx, eyes, draws, tdraw)
+
+
+def _dpvs_sector(job):
+    """Draws seen from one sector: the first hits of rays in every direction, then segments to points of the draws left."""
+    i, todo, seed = job
+    secs, ctx, eyes, draws, tdraw = _DCTX
+    rng = np.random.default_rng(seed)
+    seen = set()
+    if not len(eyes[i]):
+        return i, []
+    o = np.repeat(eyes[i], DPVS_RAYS, axis=0)
+    d = rng.normal(size=(len(o), 3))
+    h = first_hits(o, d / np.linalg.norm(d, axis=1)[:, None], ctx.v0, ctx.e1, ctx.e2)
+    seen |= set(tdraw[h[h >= 0]].tolist())
+    lib = _rays_lib()
+    import ctypes
+    for dr, j, tg in draws:
+        if dr in seen or j not in todo:
+            continue
+        if lib is not None:              # the triangles of the cells along the line, in C
+            ti = np.concatenate([ctx.tri_idx[k] for k in ctx.cells(secs[i], secs[j])])
+            P = ctypes.POINTER(ctypes.c_double)
+            f32 = lambda x: np.ascontiguousarray(x, dtype=np.float64)
+            e_, t_, a_, b_, c_ = f32(eyes[i]), f32(tg), f32(ctx.v0[ti]), f32(ctx.e1[ti]), f32(ctx.e2[ti])
+            clear = lib.k64_any_clear(e_.ctypes.data_as(P), len(e_), t_.ctypes.data_as(P), len(t_), a_.ctypes.data_as(P),
+                                      b_.ctypes.data_as(P), c_.ctypes.data_as(P), len(a_))
+        else:
+            clear = ctx.sees(eyes[i], tg, ctx.cells(secs[i], secs[j]))
+        if clear:
+            seen.add(dr)
+    return i, sorted(seen)
+
+
 def build_dpvs(m, secs, a, walk, vis, dtris, dsec, log=print):
-    """Draw-level PVS: bool matrix (sectors, draws). Draw d (triangles dtris[d] of sector dsec[d]) is
-    visible from sector A when a segment from a sample eye over A (or over a neighbour of A) reaches a
-    sample point of the draw. A sector and its neighbours always see all the draws of the sector. Only
-    tested where the sector PVS lets A see the draw's sector."""
+    """Draw-level PVS: bool matrix (sectors, draws). A draw is visible from sector A when a ray from an eye over A (or over a
+    neighbour of A) meets it first, or a segment from one of those eyes reaches a point of it. A sector and its neighbours
+    always see all the draws of the sector. A missed draw is a hole in the picture (seen 2026-12-17 from a high platform with
+    8 eyes per sector): eyes go by floor area, over every floor triangle, at several heights."""
+    import multiprocessing as mp
     import time
     n, nd = len(secs), len(dtris)
     rng = np.random.default_rng(1234)
     at = {(s['ix'], s['iz']): i for i, s in enumerate(secs)}
     tri_w = [m.pos[s['tris']] for s in secs]
-    tri_bb = [(t.min(1), t.max(1)) for t in tri_w]
-    eyes = [sample_points(m.pos, s['tris'][walk(s)], a.samples, rng, up=a.eye) if walk(s).any() else np.zeros((0, 3))
-            for s in secs]
-    rng = np.random.default_rng(4321)
-    raw = np.zeros((n, nd), bool)
-    t0 = time.time()
+    eyes = [walk_eyes(m.pos, s['tris'][walk(s)], DPVS_EYES, rng, a.eye) if walk(s).any() else np.zeros((0, 3)) for s in secs]
+    # draw of every triangle in PvsCtx order (sector by sector, s['tris'] rows)
+    key = {}
     for d in range(nd):
-        j = dsec[d]
-        sj = secs[j]
-        raw[j, d] = True
-        tg = sample_points(m.pos, dtris[d], a.samples, rng)
-        for i in range(n):
-            if i == j or not vis[i, j]:
-                continue
-            si = secs[i]
-            steps = 2 * max(abs(si['ix'] - sj['ix']), abs(si['iz'] - sj['iz'])) + 1
-            cells = {}
-            for t in np.linspace(0, 1, steps):
-                cx = int(round(si['ix'] + (sj['ix'] - si['ix']) * t))
-                cz = int(round(si['iz'] + (sj['iz'] - si['iz']) * t))
-                for dx in (-1, 0, 1):
-                    for dz in (-1, 0, 1):
-                        k = at.get((cx + dx, cz + dz))
-                        if k is not None:
-                            cells[k] = True
-            raw[i, d] = sees(eyes[i], tg, cells, tri_w, secs, tri_bb)
-        if d % 100 == 99:
-            log('k64world: draw PVS %d/%d draws, %.0f s' % (d + 1, nd, time.time() - t0))
+        for t in np.asarray(dtris[d]):
+            key[tuple(sorted(t.tolist()))] = d
+    tdraw = np.array([key.get(tuple(sorted(t.tolist())), -1) for s in secs for t in np.asarray(s['tris'])], np.int64)
+    draws = []
+    for d in range(nd):
+        t = m.pos[dtris[d]]
+        c = t.mean(1)
+        corner = (t * 0.94 + c[:, None] * 0.06).reshape(-1, 3)
+        if len(corner) > 24:
+            corner = corner[rng.choice(len(corner), 24, replace=False)]
+        draws.append((d, dsec[d], np.concatenate([area_points(m.pos, dtris[d], 12, rng), c[:12], corner])))
+    t0 = time.time()
+    jobs = [(i, {j for j in range(n) if vis[i, j]}, 1000 + i) for i in range(n)]
+    raw = np.zeros((n, nd), bool)
+    raw[np.asarray(dsec), np.arange(nd)] = True
+    np_ = max(1, min(int(os.environ.get('K64_PVS_JOBS', 0)) or (os.cpu_count() or 2) - 2, n))
+    with mp.get_context('spawn').Pool(np_, _dpvs_init, (secs, tri_w, eyes, draws, tdraw)) as pool:
+        for k, (i, seen) in enumerate(pool.imap_unordered(_dpvs_sector, jobs)):
+            raw[i, [d for d in seen if d >= 0]] = True
+            if k % 10 == 9:
+                log('k64world: draw PVS %d/%d sectors, %.0f s' % (k + 1, n, time.time() - t0), flush=True)
     out = raw.copy()
     for i, sc in enumerate(secs):
         for dx in (-1, 0, 1):
@@ -454,6 +604,8 @@ def bake(a):
         h.update(np.array([(s['ix'], s['iz'], len(s['tris'])) for s in secs], dtype=np.int64).tobytes())
         h.update(np.concatenate([ok[tb[s['tid']]] for s in secs]).tobytes())
         h.update(repr((a.eye, a.samples, nx, nz)).encode())
+        if getattr(a, 'pvs_range', 0):
+            h.update(repr(('range', float(a.pvs_range))).encode())
         key, cpath = h.hexdigest(), os.path.join(os.path.dirname(os.path.abspath(a.dst)), 'pvs_' + h.hexdigest()[:20] + '.bin')
         vis = None
         try:
@@ -466,6 +618,7 @@ def bake(a):
         if vis is not None:
             print('k64world: PVS from cache %s' % cpath)
         else:
+            a._cell_lo, a._cell = (float(lo[0]), float(lo[2])), float(cell)
             vis = build_pvs(m, secs, a, nx, nz, lambda s: ok[tb[s['tid']]])
             try:
                 with open(cpath, 'wb') as f:
@@ -475,7 +628,7 @@ def bake(a):
     dpvs = None
     if vis is not None and a.draw_pvs:
         def dpvs(dtris, dsec):
-            h2 = hashlib.sha1(b'k64dpvs1' + key.encode())
+            h2 = hashlib.sha1(b'k64dpvs2' + key.encode())
             for t in dtris:
                 h2.update(np.ascontiguousarray(t, dtype=np.int64).tobytes())
             h2.update(np.array(dsec, dtype=np.int64).tobytes())
@@ -521,7 +674,30 @@ def bake(a):
         tsec += m.vmat[m.tris[:, 0]].astype(np.int64) * len(secs)   # packing order (material, sector): a material's patches share few pages
         pw, ph = (int(x) for x in a.lm_page.lower().split('x'))
         base_tmem = pw * ph // 2
-        for bt in batches:
+
+        def resized(bt, size):                  # a base texture changed size: its vertices' ST are in texels of it
+            v = m.vmat == next(i for i, x in enumerate(batches) if x is bt)
+            m.uv[v] = m.uv[v] * [size[0] / bt['size'][0], size[1] / bt['size'][1]]
+            bt['size'] = size
+        if a.lm_duo:
+            if pw * ph > 1024:
+                sys.exit('k64world: --lm-duo: the RGBA16 lightmap page must fit 2 KB (--lm-page 32x32)')
+            base_tmem = 0x800
+            nd = 0
+            for bt in batches:
+                if bt['img'] is None or bt.get('split') or bt['mips']:
+                    continue
+                s0 = bt['img'].size
+                bt['img'], bt['fmt'], lo_, hi_, bt['gain'] = duo_base(bt['img'])
+                bt['duo'] = (lo_, hi_)
+                resized(bt, bt['img'].size)
+                nd += bt['fmt'] == 'i4'
+                print('k64world: duo: %s %dx%d -> %dx%d %s gain %.2f' % (bt.get('name', '?'), *s0, *bt['size'], bt['fmt'], bt['gain']))
+            print('k64world: duo: %d two-tone materials of %d' % (nd, len(batches)))
+            pmat = np.zeros(len(imgs), np.int64)
+            pmat[tp] = tb                       # a patch belongs to one material (the shared fullbright patch: any)
+            imgs = [np.clip(im * (2.0 / batches[pmat[i]].get('gain', 2.0)), 0, 255) for i, im in enumerate(imgs)]
+        for bt in batches if not a.lm_duo else []:
             if bt['img'] is not None and bt['fmt'] == 'ci4' and not bt.get('split') and not bt['mips']:
                 w0, h0 = bt['size']
                 w, h = w0, h0
@@ -535,14 +711,15 @@ def bake(a):
                     print('k64world: %s %dx%d -> %dx%d to fit TMEM next to a %dx%d lightmap page'
                           % (bt.get('name', '?'), w0, h0, w, h, pw, ph), file=sys.stderr)
                     bt['img'] = bt['img'].resize((w, h), Image.LANCZOS)
-                    bt['size'] = (w, h)
+                    resized(bt, (w, h))
             elif bt['img'] is not None and bt['fmt'] == 'ci4' and bt['size'][0] * bt['size'][1] // 2 > 2048 - base_tmem:
                 print('k64world: warning: %s (%dx%d) does not fit TMEM next to a %dx%d page: no lightmap'
                       % (bt.get('name', '?'), bt['size'][0], bt['size'][1], pw, ph), file=sys.stderr)
                 bt['nolm'] = True
-        key, make = kl.build(m, uv1, tp, imgs, tsec, pw, ph, a.lm_bias, 0, base_tmem)
+        key, make = kl.build(m, uv1, tp, imgs, tsec, pw, ph, a.lm_bias, 0, base_tmem, a.lm_duo)
         lm = kl.cached(a.dst + '.lm', key, make)
         lm['shift'] = (0, 0)
+        lm['duo'] = a.lm_duo
         print('k64world: lightmap: %d patches in %d pages of %dx%d' % (len(lm['patches']), len(lm['pages']), pw, ph))
     if lm:
         lm['mips'] = a.lm_mips
@@ -562,14 +739,65 @@ def bake(a):
              info['scale'], 'PVS %.1f sectors seen on average' % info['npvs'] if vis is not None else 'no PVS', len(blob)))
 
 
-def lm_cmds(sl4, tl4, shift, psize, tmem, tile=1, pal=1):
+def duo_base(img, fit=(64, 64), alt=(32, 32)):
+    """--lm-duo base texture of a lightmapped material, for TMEM without palettes (2 KB for it, 2 KB for the RGBA16
+    lightmap page): the better of a two-tone I4 up to 64x64 (colour = lo + t * (hi - lo), t = I4 texel, lo / hi on the
+    main axis of its colours) and an RGBA16 up to 32x32 (cutouts always take this one).
+    -> (image, format, lo rgb, hi rgb, gain): the colours carry `gain` (1..2), the lightmap the rest of the x2."""
+    from PIL import Image
+    img = img.convert('RGBA')
+    w0, h0 = img.size
+
+    def fitted(lim):
+        w, h = w0, h0
+        while w * h > lim[0] * lim[1] and w * h > 16:
+            if w >= h:
+                w //= 2
+            else:
+                h //= 2
+        return w, h
+    orig = np.asarray(img, np.float64)
+    cut = bool((orig[..., 3] < 128).any())
+    big = orig[..., :3].reshape(-1, 3)
+    gain = float(np.clip(255.0 / max(np.percentile(big.max(1), 99.0), 1.0), 1.0, 2.0))
+
+    def err(a):
+        up = np.asarray(Image.fromarray(a).resize((w0, h0), Image.BILINEAR), np.float64)
+        return float(((up - orig[..., :3]) ** 2).mean())
+    sc = fitted(alt)
+    flat = np.asarray(img.convert('RGB').resize(sc, Image.LANCZOS))
+    sd = fitted(fit)
+    a = np.asarray(img.convert('RGB').resize(sd, Image.LANCZOS), np.float64)
+    p = a.reshape(-1, 3)
+    mean = p.mean(0)
+    d = np.linalg.svd(p - mean, full_matrices=False)[2][0]
+    d = d if d.sum() > 0 else -d
+    t = (p - mean) @ d
+    t0, t1 = np.percentile(t, [0.3, 99.7])
+    lo, hi = np.clip(mean + t0 * d, 0, 255), np.clip(mean + max(t1, t0 + 1.0) * d, 0, 255)
+    v = hi - lo
+    q = np.clip(np.round((p - lo) @ v / max(float(v @ v), 1e-6) * 15), 0, 15)
+    duo = (lo + (q / 15)[:, None] * v).round().astype(np.uint8).reshape(a.shape)
+    if cut or err(flat) < err(duo):
+        out = np.clip(flat.astype(np.float64) * gain, 0, 255).round().astype(np.uint8)
+        im = Image.fromarray(out).convert('RGBA')
+        if cut:
+            im.putalpha(img.getchannel('A').resize(sc, Image.BOX).point(lambda x: 255 if x >= 128 else 0))
+        return im, 'rgba16', (0, 0, 0), (255, 255, 255), gain
+    im = Image.fromarray((q * 17).astype(np.uint8).reshape(sd[1], sd[0]))
+    c = lambda x: tuple(int(round(min(255.0, float(k) * gain))) for k in x)
+    return im, 'i4', c(lo), c(hi), gain
+
+
+def lm_cmds(sl4, tl4, shift, psize, tmem, tile=1, pal=1, rgba=False):
     """Per-patch lightmap state as three raw RDP commands of a kgfx sublist (8 bytes each, opcode |
     0xC0): SYNC_TILE, SET_TILE (format CI = 2, size 4 bit = 0: the CI4 page tile with this patch's shift) and SET_TILE_SIZE(tile, sl, tl)
     in 10.2 texels, taken modulo the repeating page."""
     pw, ph = psize
-    line = pw // 2 // 8                                         # CI4 row in 64-bit words
+    line = pw * 2 // 8 if rgba else pw // 2 // 8                # RGBA16 / CI4 row in 64-bit words
+    fmt, siz, pal = (0, 2, 0) if rgba else (2, 0, pal)
     sf = lambda v: v if v >= 0 else 16 + v                      # shift field: 11..15 shift up
-    t = ((0xC0 | 0x35) << 56 | 2 << 53 | 0 << 51 | (line & 0x1FF) << 41 | (tmem // 8) << 32 | tile << 24 | pal << 20
+    t = ((0xC0 | 0x35) << 56 | fmt << 53 | siz << 51 | (line & 0x1FF) << 41 | (tmem // 8) << 32 | tile << 24 | pal << 20
          | (ph.bit_length() - 1) << 14 | sf(shift[1]) << 10 | (pw.bit_length() - 1) << 4 | sf(shift[0]))
     w = (0xC0 | 0x32) << 56 | (sl4 & 0xFFF) << 44 | (tl4 & 0xFFF) << 32 | tile << 24 | ((sl4 + 4) & 0xFFF) << 12 | ((tl4 + 4) & 0xFFF)
     return [((0xC0 | 0x28) << 24, 0), (t >> 32, t & 0xFFFFFFFF), (w >> 32, w & 0xFFFFFFFF)]
@@ -690,13 +918,14 @@ def write_blob(m, batches, secs, flip, src='world', grid=None, vis=None, lm=None
     # (header flag K64_WORLD_HDR_RAWRUN; kgfx piece RAWRUN). CULL ranges count slots, so they stay right.
     run = (lambda c: [(OP_RAWRUN << 24 | len(c), 0)] + c) if rawrun else (lambda c: c)
     nface = [0]
+    duo = bool(lm) and bool(lm.get('duo'))
     if lm:
         offs_lm = lm_patch_offsets(m, lm)
         tp = np.asarray(lm['tri_patch'], dtype=np.int64)
         psize = lm['pages'][0].size
         pp = lm['patch_page']
         for bt in batches:
-            if bt['img'] is not None and bt['fmt'] == 'ci4' and not bt['mips'] and not bt.get('split') and not bt.get('nolm'):
+            if bt['img'] is not None and ('duo' in bt if duo else bt['fmt'] == 'ci4' and not bt['mips'] and not bt.get('split') and not bt.get('nolm')):
                 bt['flags'] |= MAT_LIGHTMAP
                 if lm.get('mips', 0) > 1 and min(bt['size']) >= 4:
                     bt['lmmips'] = lm['mips']
@@ -756,8 +985,9 @@ def write_blob(m, batches, secs, flip, src='world', grid=None, vis=None, lm=None
                 def key_cmds(pat, full=False):
                     # full: the patch closing a chunk behind a CULL (the SET_TILE before it may have been skipped)
                     sh = lm['patch_shift'][pat] if 'patch_shift' in lm else lm['shift']
-                    c3 = lm_cmds(*offs_lm[pat], sh, psize, lm['lm_tmem'])
-                    if c3[1] == last_t[0] and not full:
+                    c3 = lm_cmds(*offs_lm[pat], sh, psize, lm['lm_tmem'], rgba=duo)
+                    # rawrun: the RSP may skip the run before this one (its patch faces away) with the SET_TILE in it
+                    if c3[1] == last_t[0] and not full and not rawrun:
                         return run([c3[0], c3[2]])
                     last_t[0] = c3[1]
                     return run(c3)
@@ -782,7 +1012,7 @@ def write_blob(m, batches, secs, flip, src='world', grid=None, vis=None, lm=None
                 c = [x for x in c if x[0] >> 24 != km.OP_MTX]      # the runtime loads the sector's
                 if pat is not None:
                     sh = lm['patch_shift'][pat] if 'patch_shift' in lm else lm['shift']
-                    cmds += run(lm_cmds(*offs_lm[pat], sh, psize, lm['lm_tmem']))
+                    cmds += run(lm_cmds(*offs_lm[pat], sh, psize, lm['lm_tmem'], rgba=duo))
                 if gi < len(groups) - 1:
                     c = [x for x in c if x[0] >> 24 != km.OP_RET]  # one RET at the end of the draw
                 cmds += c
@@ -836,7 +1066,7 @@ def write_blob(m, batches, secs, flip, src='world', grid=None, vis=None, lm=None
             dv.sum() / len(secs), len(draws), sum(float(vis[i][dsecs].sum()) for i in range(len(secs))) / len(secs)))
     off_sectors = put(b''.join(struct.pack('>9f', *s['lo'], *s['hi'], *(s['o'] * scale)) for s in secs), 4)
     off_draws = put(b''.join(struct.pack('>IHH', off_cmds + c * 8, si, pg) for c, si, pg in draws), 4)
-    hflags = HDR_RAWRUN if (rawrun and lm) else 0
+    hflags = (HDR_RAWRUN if (rawrun and lm) else 0) | (HDR_DUO if duo else 0)
     if dbox:
         # Per draw, right after the draw table (header flags bit 0, K64_WORLD_HDR_DBOX), 8 bytes: the box of its vertices in
         # units of 2^k lattice steps from the sector origin (s8 lo xyz rounded down, hi xyz rounded up; k = header flags
@@ -884,9 +1114,16 @@ def write_blob(m, batches, secs, flip, src='world', grid=None, vis=None, lm=None
             len(draws), 1 << bk, none1, len(pal)))
     # the RSP reads everything up to here: the runtime writes it back from the blob's start
     flush_end = len(body) + hs
-    offs = [put(k64bake.tex_blob(bt['img'], bt['fmt'], src, bt['mips'] or bt.get('lmmips', False))) if bt['img'] is not None else 0 for bt in batches]
+    offs = []
+    for bt in batches:
+        if bt['img'] is None:
+            offs.append(0)
+            continue
+        if duo and bt['flags'] & MAT_LIGHTMAP:      # 16 bytes before the texture blob: lo, hi (RGBA8), 0, 0
+            put(struct.pack('>4B4B8x', *bt['duo'][0], 255, *bt['duo'][1], 255))
+        offs.append(put(k64bake.tex_blob(bt['img'], bt['fmt'], src, bt['mips'] or bt.get('lmmips', False))))
     if lm:
-        pofs = [put(k64bake.tex_blob(im, 'ci4', src)) for im in lm['pages']]
+        pofs = [put(k64bake.tex_blob(im, 'rgba16' if duo else 'ci4', src)) for im in lm['pages']]
         off_lm = put(b''.join(struct.pack('>I', o) for o in pofs), 4)
     else:
         off_lm = 0
@@ -928,6 +1165,8 @@ def add_args(sp):
                    'slots (header flag 2; needs a libk64 with the kgfx RAWRUN piece)')
     w.add_argument('--chunk-cull', type=int, default=0, help='N > 0: a CULL after each vertex load of a draw of several loads, '
                    'when at least N triangle units would be skipped (all its vertices outside one frustum plane)')
+    w.add_argument('--pvs-range', type=float, default=0, help='PVS: sector pairs whose XZ boxes are farther apart than this '
+                   '(scene units, the draw distance) are not visible; skips their rays (faster bake, smaller view sets)')
     w.add_argument('--no-pvs', action='store_true', help='skip the PVS: every sector may see every other')
     w.add_argument('--lightmap', default='', help='lightmap description (JSON: page, shift, lm_tmem, base_tmem, '
                    'tri_patch, patches; docs/LIGHTMAPS.md): K6W2 blob, ci4 materials drawn in two cycles')
@@ -935,6 +1174,9 @@ def add_args(sp):
                    'k64_lm (an image index) per patch (tools/k64lightmap.py): atlas packed and quantised here')
     w.add_argument('--lm-page', default='64x32', help='lightmap page size (power-of-two WxH CI4 texels; page + base '
                    'texture must fit the 2 KB of TMEM texels: 64x32 leaves 32x32 for the base)')
+    w.add_argument('--lm-duo', action='store_true', help='lightmapped materials without palettes: base two-tone I4 up to 64x64 (or RGBA16 '
+                   '32x32 when that is closer) + RGBA16 lightmap page (needs --lm-page 32x32): 4x the base texels of the CI4 path, '
+                   'same combiner cycles (docs/LIGHTMAPS.md)')
     w.add_argument('--lm-floor', type=float, default=0.0, help='lightmap floor, 0..255 (before --lm-gamma)')
     w.add_argument('--lm-gamma', type=float, default=1.0, help='lightmap display gamma: light = light^(1/gamma) before '
                    'quantising (>1 brightens dark scenes)')

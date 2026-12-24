@@ -19,8 +19,9 @@
 //     bumps), at most 3 per sphere and surface.
 //   - box / mesh: box corners against the triangle planes (inside the triangle prism, merged per
 //     corner by normal), plus triangle vertices that poke inside the box (normal = the box face
-//     of least penetration). No edge / edge test: a mesh edge that slices a box face without a
-//     vertex inside it is not seen (keep ridges coarser than the boxes, or use a sphere).
+//     of least penetration). Edge / edge (box edge x triangle edge, one contact each) only when
+//     `mesh_edges` is on: without it a mesh edge that slices a box face without a vertex inside
+//     it is not seen (keep ridges coarser than the boxes, or use a sphere).
 //   - contacts are speculative up to `margin` (a gap closes at most gap/dt per step), position
 //     error is fixed by Baumgarte with `slop` and a speed cap, restitution above `rest_threshold`.
 //   - warm starting: contacts are matched with last step's by (pair, feature id); box / box
@@ -111,6 +112,7 @@ typedef struct k64_b3world {
   float sleep_time;              // seconds below the limits before sleeping (0.5); huge = never
   float mesh_friction, mesh_restitution;   // material of the level mesh (0.6, 0)
   int iterations;                // solver iterations (default 8)
+  u8 mesh_edges;                 // box / mesh: also test box edges against triangle edges (default 0, ~+25% of the mesh query cost)
   k64_colmesh_t *mesh;           // level (NULL: none); its attached kinematic bodies count too
   k64_b3body_t *bodies;
   u16 max_bodies, nbodies;       // capacity; slots in use (high-water mark)
@@ -145,8 +147,9 @@ int k64_b3_add_sphere(k64_b3world_t *w, k64_vec3_t pos, float radius, float dens
 // Add a capsule: segment of half length `half_len` along the body's local Y (rotated by q) swept by `radius`
 // (density 0 = static; mass = density * volume, inertia of a cylinder + caps approximated as one cylinder).
 // Contacts: capsule / sphere and capsule / capsule use the closest points of the segments; capsule / box and
-// capsule / level mesh use up to 4 spheres of the capsule's radius spread along the segment (spacing <= radius),
-// so a thin ridge or a box edge that passes between two samples is missed (keep the radius >= 0.15 m).
+// capsule / level mesh use up to 4 spheres of the capsule's radius spread along the segment (spacing <= radius).
+// Against the level mesh each triangle also gets one more sphere at the point of the segment closest to its edges, so a ridge
+// thinner than the spacing is seen; capsule / box still misses a box edge that passes between two samples (keep radius >= 0.15 m).
 int k64_b3_add_capsule(k64_b3world_t *w, k64_vec3_t pos, float radius, float half_len, k64_quat_t q, float density);
 // Continuous collision with the level mesh: each step the body's core sphere (radius = sphere radius, capsule
 // radius or the smallest half extent of a box) is swept from p to p + v dt over the mesh (k64_colmesh_sweep_sphere)

@@ -127,7 +127,9 @@ typedef union K64_ALIGN(8) {
     u32 src;                            // dma8 << 24 | physical address of the first sample;
                                         // 0 = BLOCK, 1 = END, 2 = VADPCM decode, 3 = RAMP
                                         // (w[1] = dL << 16 | dR: per-frame volume step of
-                                        // the next voice record)
+                                        // the next voice record), 4 = MIXPV (w[1] = table
+                                        // of voice records, w[2] = block << 16 | voices << 8
+                                        // | frames - 1, w[3] = work table; docs/AUDIO.md)
     u32 step;                           // BLOCK: physical address of the block's frames
     u16 frac;                           // BLOCK: frames
     u8 start, count1;                   // frames start .. start + count1 of the block

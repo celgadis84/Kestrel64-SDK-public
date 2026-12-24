@@ -12,6 +12,7 @@
 #   bitstream (frame: header code, 8 payload codes), padded with zero bits to an even byte count,
 #   u16 BE: byte length of the NEXT record (0 for the last).
 # Blocks do not depend on each other: decode any block alone (seek, loop).
+import collections
 import heapq
 import struct
 
@@ -87,11 +88,9 @@ def split_frames(data):
 
 def build(data):
     """-> (hdr_lengths, pay_lengths) for the frames in data."""
-    hc, pc = {}, {}
-    for i in range(0, len(data), 9):
-        hc[data[i]] = hc.get(data[i], 0) + 1
-        for b in data[i + 1:i + 9]:
-            pc[b] = pc.get(b, 0) + 1
+    pay = bytearray(data)           # payload bytes in scan order (the order breaks ties in code_lengths)
+    del pay[0::9]
+    hc, pc = dict(collections.Counter(bytes(data[0::9]))), dict(collections.Counter(bytes(pay)))
     return code_lengths(hc, MAX_LEN), code_lengths(pc, MAX_LEN)
 
 
@@ -112,12 +111,36 @@ def encode_block(frames, hcodes, pcodes):
     return acc.to_bytes(n // 8, 'big')
 
 
+def _encode_blocks_c(data, hc, pc, step):
+    """encode_block over the whole run with the C kernel (k64adpcm_enc.c); None without it."""
+    import ctypes
+    import k64adpcm
+    if len(data) % 9 or not k64adpcm._load_kernel():
+        return None
+    tabs = []
+    for codes in (hc, pc):
+        code, length = (ctypes.c_uint16 * 256)(), (ctypes.c_uint8 * 256)()
+        for s, (c, l) in codes.items():
+            code[s], length[s] = c, l
+        tabs += [code, length]
+    out = ctypes.create_string_buffer(step * 2 + 2)
+    recs = []
+    for i in range(0, len(data), step):
+        blk = bytes(data[i:i + step])
+        n = k64adpcm._vhuf(blk, len(blk) // 9, *tabs, out)
+        recs.append(ctypes.string_at(out, n))
+    return recs
+
+
 def compress(data):
     """VADPCM frame bytes -> (hdr_lengths, pay_lengths, [records without the next-length tail])."""
     hl, pl = build(data)
     hc, pc = canonical(hl), canonical(pl)
-    frames = split_frames(data)
-    recs = [encode_block(frames[i:i + BLOCK_FRAMES], hc, pc) for i in range(0, len(frames), BLOCK_FRAMES)]
+    step = BLOCK_FRAMES * 9
+    recs = _encode_blocks_c(data, hc, pc, step)
+    if recs is None:
+        frames = split_frames(data)
+        recs = [encode_block(frames[i:i + BLOCK_FRAMES], hc, pc) for i in range(0, len(frames), BLOCK_FRAMES)]
     return hl, pl, recs
 
 

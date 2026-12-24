@@ -89,41 +89,108 @@ void k64_voice_volume(k64_voice_t *v, s16 vol_l, s16 vol_r, u32 frames) {
 }
 
 // Decode records for an ADPCM voice up to stream sample `need` (exclusive), whole groups.
+// The decoder's fields are kept in locals (the record stores may alias them) and stored back.
 static u32 adpcm_records(k64_adpcm_voice_t *d, k64_mixrec_t *r, u32 cap, u32 need) {
   const k64_adpcm_t *a = d->a;
+  u32 dec = d->dec;
+  if (dec >= need) return 0;
   u32 nr = 0, groups = 0;
-  while (d->dec < need) {
+  u32 src = d->src, in = d->in, lap = d->lap, nframes = a->nframes;
+  bool ended = d->ended;
+  u32 ring = K64_PHYS(d->ring), self = K64_PHYS(d);
+  // the frames' RDRAM address (a streamed source reads the window of the current lap)
+  u32 fbase = K64_PHYS(d->fb[lap] ? d->fb[lap] : a->frames);
+  // chain: the last record completed a group and ends at output oend with nfr frames; the
+  // next group continues it (same input run, next ring group) unless the sample loops or the
+  // ring wraps first. One record covers up to 256 frames (the overlay decodes 16 at a time),
+  // storing only the state after its last group (intermediate slots are never read: a list
+  // starts at the group after the previous list's last one)
+  bool chain = false;
+  u32 oend = 0, nfr = 0;
+  while (dec < need) {
     // g: ring group being decoded; next: state slot before the group after it
-    u32 g = d->dec / K64_ADPCM_GROUP % ADPCM_GROUPS, next = 1 + (g + 1) % ADPCM_GROUPS;
-    s16 *o = &d->ring[g * K64_ADPCM_GROUP];
+    u32 g = dec / K64_ADPCM_GROUP % ADPCM_GROUPS, next = 1 + (g + 1) % ADPCM_GROUPS;
+    u32 o = ring + g * K64_ADPCM_GROUP * 2;
+    if (!ended && nframes - src >= ADPCM_GFRAMES) {
+      // whole groups with no loop / end in them, up to the ring's end: one record (or more
+      // frames for the previous one), as the loop below would give them group by group
+      u32 ng = (need - dec + K64_ADPCM_GROUP - 1) / K64_ADPCM_GROUP;
+      if (ng > ADPCM_GROUPS - g) ng = ADPCM_GROUPS - g;
+      if (ng > (nframes - src) / ADPCM_GFRAMES) ng = (nframes - src) / ADPCM_GFRAMES;
+      u32 k = ng * ADPCM_GFRAMES;
+      next = 1 + (g + ng) % ADPCM_GROUPS;
+      if (chain && o == oend && nfr + k <= 256) {
+        u32 *w = r[nr - 1].w;
+        w[1] += k << 24;
+        w[2] = (w[2] & 0x80FFFFFF) | next << 24;
+        nfr += k;
+      } else {
+        K64_ASSERT(nr < cap);
+        u32 *w = r[nr++].w;
+        w[0] = 2;
+        w[1] = (k - 1) << 24 | (fbase + src * 9);
+        w[2] = (u32)(o == ring) << 31 | next << 24 | o;
+        w[3] = in << 24 | self;
+        nfr = k;
+      }
+      chain = true;
+      oend = o + k * 32;
+      in = next;
+      src += k;
+      dec += ng * K64_ADPCM_GROUP;
+      groups += ng;
+      continue;
+    }
     u32 left = ADPCM_GFRAMES;
-    while (left && !d->ended) {
-      if (d->src == a->nframes) {
-        if (a->loop_start == K64_NO_LOOP) { d->ended = true; break; }
+    while (left && !ended) {
+      if (src == nframes) {
+        if (a->loop_start == K64_NO_LOOP) { ended = true; break; }
         // loop: the rest is decoded from the loop point, starting from the loop state (slot 0)
-        d->src = a->loop_start / 16;
-        d->in = 0;
-        d->lap ^= 1;
+        src = a->loop_start / 16;
+        in = 0;
+        lap ^= 1;
+        fbase = K64_PHYS(d->fb[lap] ? d->fb[lap] : a->frames);
+        chain = false;
       }
       // frames of this record; last: it completes the group, so the state after it is stored
-      u32 k = a->nframes - d->src < left ? a->nframes - d->src : left;
+      u32 k = nframes - src < left ? nframes - src : left;
       bool last = k == left;
+      if (chain && o == oend && nfr + k <= 256) {
+        // continues the previous record: more frames, and the state after them stored
+        u32 *w = r[nr - 1].w;
+        w[1] += k << 24;
+        w[2] = (w[2] & 0x80FFFFFF) | (last ? next : 0) << 24;
+        nfr += k;
+        chain = last;
+        oend = o + k * 32;
+        in = last ? next : 0;
+        src += k;
+        o += k * 32;
+        left -= k;
+        continue;
+      }
+      chain = last;
+      oend = o + k * 32;
+      nfr = k;
       K64_ASSERT(nr < cap);
       // decode record, layout as read by adpcm_cpu
-      r[nr++] = (k64_mixrec_t){ .w = { 2, (k - 1) << 24 | K64_PHYS((d->fb[d->lap] ? d->fb[d->lap] : a->frames) + d->src * 9),
-        (u32)(o == d->ring) << 31 | (last ? next : 0) << 24 | K64_PHYS(o),
-        (u32)d->in << 24 | K64_PHYS(d) } };
+      u32 *w = r[nr++].w;
+      w[0] = 2;
+      w[1] = (k - 1) << 24 | (fbase + src * 9);
+      w[2] = (u32)(o == ring) << 31 | (last ? next : 0) << 24 | o;
+      w[3] = in << 24 | self;
       // after a loop split the next record starts from the loop state (slot 0), else from next
-      d->in = last ? next : 0;
-      d->src += k;
-      o += k * 16;
+      in = last ? next : 0;
+      src += k;
+      o += k * 32;
       left -= k;
     }
-    d->dec += K64_ADPCM_GROUP;
+    dec += K64_ADPCM_GROUP;
     groups++;
   }
+  d->dec = dec; d->src = src; d->in = (u8)in; d->lap = lap; d->ended = ended;
   // no decoding over samples still to be mixed
-  K64_ASSERT(groups < ADPCM_GROUPS && d->dec <= d->rd + K64_ADPCM_RING);
+  K64_ASSERT(groups < ADPCM_GROUPS && dec <= d->rd + K64_ADPCM_RING);
   return nr;
 }
 
@@ -214,16 +281,88 @@ static u32 aux_records(const k64_mixrec_t *r, u32 n, k64_mixrec_t *o, u32 cap, s
 }
 
 // Whole-list build (no tick, no aux bus: the voices do not change between blocks): voice by
-// voice instead of block by block. Each ADPCM voice gets its decode records in one go, then a
-// voice with no ramp gets its records in 32-bit arithmetic (stop or loop wrap included);
-// ramping voices go through voice_records block by block. The records of each voice are
-// written to the tail of `recs` and then interleaved by block at the front, behind the decode
-// records (no move at the end). Same records as the block by block build, except the order of
-// the decode records of different voices (each voice's own are in order; the voices' decoders
-// are independent). Returns 0 without touching anything when it does not apply (a decode that
-// would need the ring space of samples mixed in this list, a voice looping on less than 4
-// blocks, a list that might not fit `cap`): the caller then builds block by block.
+// voice instead of block by block. Each ADPCM voice gets its decode records in one go. A voice
+// with no ramp whose position stays before its end (or loop wrap) over the whole list has one
+// record per block: those are written straight to their place in the list (the common case,
+// see direct_records). The others (a ramp, a stop or a wrap inside the list) get their records
+// at the tail of `recs` (32-bit arithmetic, or voice_records with a ramp), copied into place
+// after. Same records as the block by block build, except the order of the decode records of
+// different voices (each voice's own are in order; the voices' decoders are independent).
+// Returns 0 without touching anything when it does not apply (a decode that would need the
+// ring space of samples mixed in this list, a voice looping on less than 4 blocks, a list that
+// might not fit `cap`): the caller then builds block by block.
 #define WL_BLOCKS 16
+
+// MIXPV (docs/AUDIO.md "Persistent voices"): the voices with one record per block go into one
+// table record each, after the list's END, and a MIXPV record at the start of every block
+// mixes them all (the RSP walks the table, advances each voice by a block and keeps the result
+// in pv_work for the next block). 0: one record per voice and block (direct_records).
+#ifndef K64_MIXER_PV
+#define K64_MIXER_PV 1
+#endif
+// Table entries: a voice over a run of whole blocks with no end / wrap in them (first, last
+// block). Chunks of 8 records: 7 entries, then a header record with 2 bytes (first, last) per
+// entry. A voice that wraps or stops inside the list has an entry per run of such blocks and
+// ordinary records in the blocks where it wraps or stops.
+#define PV_MAX  (2 * K64_MIXER_VOICES)
+#define PV_WORK ((PV_MAX + 6) / 7 * 8)              // whole 8-record chunks (the RSP writes 128 B)
+// written only by the RSP (the CPU reference keeps its own copy): never in D$ after the first
+// invalidate below
+static k64_mixrec_t pv_work[PV_WORK] __attribute__((aligned(16)));
+
+// The table record of a voice at sample idx + frac / 65536 (frames 0 .. 127; the RSP sets the
+// count of a short last block). The DMA length covers any block start (src & 7 up to 7, frac
+// up to 0xFFFF).
+static void pv_entry(k64_mixrec_t *t, const s16 *data, u32 idx, u32 frac, u32 step, u32 w3) {
+  u32 last = ((0xFFFFu + (K64_MIXER_BLOCK - 1) * step) >> 16) + 1;   // highest sample read
+  u32 bytes = 7 + (last + 1) * 2;
+  K64_ASSERT(bytes <= SRCBUF_BYTES);
+  t->w[0] = (((bytes + 7) >> 3) - 1) << 24 | (K64_PHYS(data) + idx * 2);
+  t->w[1] = step;
+  t->w[2] = frac << 16 | (K64_MIXER_BLOCK - 1);
+  t->w[3] = w3;
+}
+
+// The table record of a voice with no end / wrap in the list, and the voice advanced over the
+// list's frames. Returns the samples advanced.
+static u32 pv_record(k64_mixrec_t *t, k64_voice_t *v, u32 frames) {
+  u32 step = v->step, idx = v->idx;
+  pv_entry(t, v->data, idx, v->frac, step, (u32)(u16)v->vol_l << 16 | (u16)v->vol_r);
+  u32 q = v->frac + frames * step;
+  v->idx = idx + (q >> 16);
+  v->frac = (u16)q;
+  return q >> 16;
+}
+
+#if !K64_MIXER_PV
+// The records of a voice with one record per block (no ramp, no end within the list), each
+// written at its slot: an add and a few shifts per block, no multiply but for a short last
+// block. Same records as the general loop gives. Plain 32-bit stores (merged into 64-bit ones,
+// with their shifts, they cost more). Returns the samples advanced.
+static u32 __attribute__((noinline, optimize("no-store-merging")))
+direct_records(k64_mixrec_t *recs, const u16 *slot, u32 nb, u32 last_n, k64_voice_t *v) {
+  u32 step = v->step, idx = v->idx, frac = v->frac, i0 = idx;
+  u32 dphys = K64_PHYS(v->data), w3 = (u32)(u16)v->vol_l << 16 | (u16)v->vol_r;
+  u32 bstep = K64_MIXER_BLOCK * step;
+  for (u32 b = 0; b < nb; b++) {
+    u32 n = K64_MIXER_BLOCK, q = frac + bstep;
+    if (b + 1 == nb) { n = last_n; q = frac + n * step; }
+    u32 src = dphys + idx * 2;
+    u32 last = ((q - step) >> 16) + 1;               // highest sample read
+    u32 bytes = (src & 7) + (last + 1) * 2;          // from src's 8-byte line through it
+    u32 *w = recs[slot[b]].w;
+    w[0] = (((bytes + 7) >> 3) - 1) << 24 | src;
+    w[1] = step;
+    w[2] = frac << 16 | (n - 1);                     // frac, start 0, count1
+    w[3] = w3;
+    idx += q >> 16;
+    frac = q & 0xFFFF;
+  }
+  v->idx = idx; v->frac = (u16)frac;
+  return idx - i0;
+}
+#endif
+
 static u32 build_whole(k64_mixer_t *m, k64_mixrec_t *recs, u32 cap, s16 *out, u32 frames) {
   u32 nb = (frames + K64_MIXER_BLOCK - 1) / K64_MIXER_BLOCK;
   if (nb > WL_BLOCKS) return 0;
@@ -264,13 +403,37 @@ static u32 build_whole(k64_mixer_t *m, k64_mixrec_t *recs, u32 cap, s16 *out, u3
   }
   u32 front = 0;
   if (nd) { recs[nd] = (k64_mixrec_t){ .src = 1 }; front = nd + 1; }
-  // each voice's records, from the tail of recs down: cnt per voice and block
+  // records per voice and block: 1 for the direct voices (bit j of `direct`), the others' at
+  // the tail of recs (vr[j]), counted in cnt
   u8 cnt[K64_MIXER_VOICES][WL_BLOCKS];
-  u32 tail = cap;
+  u32 tail = cap, direct = 0;
   k64_mixrec_t *vr[K64_MIXER_VOICES];
   u32 last_n = frames - (nb - 1) * K64_MIXER_BLOCK;
+#if K64_MIXER_PV
+  k64_mixrec_t pvt[PV_MAX];                   // the table entries, in voice order
+  u8 pvb[PV_MAX][2];                          // their first and last block
+  u32 npv = 0;
+#endif
   for (u32 j = 0; j < nact; j++) {
     k64_voice_t *v = &m->v[act[j]];
+    if (!v->ramp) {
+      // lim: where the position ends (a one-shot within the ring) or wraps (loop, ring); the
+      // position after the list stays before it: one record per block (lim is fixed meanwhile,
+      // idx + left of a one-shot does not move)
+      bool oneshot = v->adpcm && v->adpcm->a->loop_start == K64_NO_LOOP;
+      u32 lim = oneshot && v->idx + v->left <= v->len ? v->idx + v->left : v->len;
+      if (v->idx + (((u32)v->frac + frames * v->step) >> 16) < lim) {
+        direct |= 1u << j;
+#if K64_MIXER_PV
+        // one table entry over every block
+        u32 adv = pv_record(&pvt[npv], v, frames);
+        pvb[npv][0] = 0; pvb[npv][1] = (u8)(nb - 1);
+        npv++;
+        if (v->adpcm) { v->adpcm->rd += adv; if (oneshot) v->left -= adv; }
+#endif
+        continue;
+      }
+    }
     u32 room = (v->ramp ? 5 : 2) * nb + 1;     // this voice's share of `bound` (+1: a wrap and a stop in one block)
     tail -= room;
     k64_mixrec_t *r = recs + tail;
@@ -289,6 +452,37 @@ static u32 build_whole(k64_mixer_t *m, k64_mixrec_t *recs, u32 cap, s16 *out, u3
       u32 k = 0, b = 0;
       for (; b < nb && !stop; b++) {
         u32 n = b + 1 < nb ? K64_MIXER_BLOCK : last_n, s = 0, k0 = k;
+#if K64_MIXER_PV
+        if (npv < PV_MAX) {
+          // the run of whole blocks from b with no end / wrap in them (each one record, start
+          // 0): one table entry. A block is in it while the position at its end stays before
+          // lim: frames * step < room (lim is fixed over the run: idx + left of a one-shot does
+          // not move). Counted by adds (a divide is 37 cycles)
+          u32 lim = oneshot && idx + left <= v->len ? idx + left : v->len, dist = lim - idx;
+          u32 m = 0, fr = 0;
+          if (dist > 0x7FFF) { m = nb - b; fr = (nb - 1 - b) * K64_MIXER_BLOCK + last_n; }   // > 8192 frames away
+          else {
+            u32 room = (dist << 16) - frac, bstep = K64_MIXER_BLOCK * step, acc = bstep;
+            while (b + m + 1 < nb && acc < room) { m++; acc += bstep; }
+            fr = m * K64_MIXER_BLOCK;
+            if (b + m + 1 == nb && (fr + last_n) * step < room) { m++; fr += last_n; }
+          }
+          if (m) {
+            pv_entry(&pvt[npv], data, idx, frac, step, w3);
+            pvb[npv][0] = (u8)b;
+            pvb[npv][1] = (u8)(b + m - 1);
+            npv++;
+            u32 q = frac + fr * step, adv = q >> 16;
+            rd += adv;
+            if (oneshot) left -= adv;
+            idx += adv;
+            frac = q & 0xFFFF;
+            for (u32 e = b + m; b < e; b++) cnt[j][b] = 0;
+            b--;                               // the for's b++: the block after the run
+            continue;
+          }
+        }
+#endif
         while (n) {
           // lim: where the position ends (a one-shot within the ring) or wraps (loop, ring)
           u32 lim = v->len;
@@ -335,21 +529,82 @@ static u32 build_whole(k64_mixer_t *m, k64_mixrec_t *recs, u32 cap, s16 *out, u3
       }
     }
   }
-  // interleave: per block the voices' records, then BLOCK
+  // the list: per block the voices' records in voice order, then BLOCK. slot[j][b]: where the
+  // first record of voice j in block b goes, bslot[b]: the BLOCK record
+  u16 slot[K64_MIXER_VOICES][WL_BLOCKS], bslot[WL_BLOCKS];
   u32 nr = front;
-  u32 pos[K64_MIXER_VOICES];
-  for (u32 j = 0; j < nact; j++) pos[j] = 0;
+#if K64_MIXER_PV
+  // the table (MIXPV first in every block), the other records after it
+  u16 pvslot[WL_BLOCKS];
+  for (u32 b = 0; b < nb; b++) {
+    if (npv) pvslot[b] = (u16)nr++;
+    for (u32 j = 0; j < nact; j++) {
+      slot[j][b] = (u16)nr;
+      nr += direct >> j & 1 ? 0 : cnt[j][b];
+    }
+    bslot[b] = (u16)nr++;
+  }
+  u32 tbase = nr + 1, ntr = (npv + 6) / 7 * 8;  // the table, after the END
+  K64_ASSERT(tbase + ntr <= tail);
+  static bool pv_clean;
+  if (npv && !pv_clean) { k64_dcache_invalidate(pv_work, sizeof pv_work); pv_clean = true; }
+#else
   for (u32 b = 0; b < nb; b++) {
     for (u32 j = 0; j < nact; j++) {
-      const k64_mixrec_t *s = vr[j] + pos[j];
-      for (u32 c = cnt[j][b]; c; c--) recs[nr++] = *s++;
-      pos[j] += cnt[j][b];
+      slot[j][b] = (u16)nr;
+      nr += direct >> j & 1 ? 1 : cnt[j][b];
     }
-    u32 n = b + 1 < nb ? K64_MIXER_BLOCK : last_n;
-    recs[nr++] = (k64_mixrec_t){ .src = 0, .step = K64_PHYS(out + b * K64_MIXER_BLOCK * 2), .frac = (u16)n };
+    bslot[b] = (u16)nr++;
   }
   K64_ASSERT(nr < tail);
+#endif
+  for (u32 j = 0; j < nact; j++) {
+    k64_voice_t *v = &m->v[act[j]];
+    if (direct >> j & 1) {
+#if !K64_MIXER_PV
+      u32 adv = direct_records(recs, slot[j], nb, last_n, v);
+      if (v->adpcm) {
+        v->adpcm->rd += adv;
+        if (v->adpcm->a->loop_start == K64_NO_LOOP) v->left -= adv;
+      }
+#endif
+    } else {
+      // 16-byte records as two doublewords each (may_alias: written as u32 words)
+      typedef u64 __attribute__((may_alias)) u64a;
+      const u64a *s = (const u64a *)vr[j];
+      for (u32 b = 0; b < nb; b++) {
+        u64a *d = (u64a *)(recs + slot[j][b]);
+        for (u32 c = cnt[j][b]; c; c--) { d[0] = s[0]; d[1] = s[1]; d += 2; s += 2; }
+      }
+    }
+  }
+  for (u32 b = 0; b < nb; b++) {
+    u32 n = b + 1 < nb ? K64_MIXER_BLOCK : last_n;
+    recs[bslot[b]] = (k64_mixrec_t){ .src = 0, .step = K64_PHYS(out + b * K64_MIXER_BLOCK * 2), .frac = (u16)n };
+#if K64_MIXER_PV
+    if (npv)
+      recs[pvslot[b]] = (k64_mixrec_t){ .w = { 4, K64_PHYS(&recs[tbase]),
+                                               b << 16 | npv << 8 | (n - 1), K64_PHYS(pv_work) } };
+#endif
+  }
   recs[nr++] = (k64_mixrec_t){ .src = 1 };
+#if K64_MIXER_PV
+  // the table after the END: 7 entries per chunk, then their (first, last) blocks
+  {
+    typedef u64 __attribute__((may_alias)) u64a;
+    k64_mixrec_t *t = recs + tbase;
+    u8 *h = (u8 *)(t + 7);
+    for (u32 k = 0, e = 0; k < npv; k++) {
+      const u64a *s = (const u64a *)&pvt[k];
+      u64a *d = (u64a *)t;
+      d[0] = s[0]; d[1] = s[1];
+      h[0] = pvb[k][0]; h[1] = pvb[k][1];
+      t++; h += 2;
+      if (++e == 7) { e = 0; t++; h = (u8 *)(t + 7); }   // past the header to the next chunk
+    }
+  }
+  nr += ntr;
+#endif
   k64_dcache_writeback(recs, nr * sizeof *recs);
   return nr;
 }
@@ -550,6 +805,23 @@ const k64_mixrec_t *k64_adpcm_run_cpu(const k64_mixrec_t *r) {
   return r + 1;                              // past the END of the decode records
 }
 
+// One voice record (segment) into the block, with the per-frame volume step of a RAMP.
+static void mix_record(const k64_mixrec_t *r, s32 dl, s32 dr, s16 *blk) {
+  const s16 *s = K64_KSEG0(r->src & 0x00FFFFFF);
+  u32 p = r->frac;
+  for (u32 f = r->start; f <= (u32)r->start + r->count1; f++, p += r->step) {
+    // 16.16 position: integer sample index and fraction (linear interpolation)
+    u32 i = p >> 16, x = p & 0xFFFF;
+    s32 v = (s32)(((s64)s[i] * 65536 + (s64)(s[i + 1] - s[i]) * (s32)x) >> 16);
+    s32 vl = r->vol_l + (s32)(f - r->start) * dl, vr = r->vol_r + (s32)(f - r->start) * dr;
+    // Q15 volume as vmulf, then the saturating sum into the block
+    s32 tl = clamp16((s32)(((s64)v * vl * 2 + 0x8000) >> 16));
+    s32 tr = clamp16((s32)(((s64)v * vr * 2 + 0x8000) >> 16));
+    blk[f * 2]     = clamp16(blk[f * 2] + tl);
+    blk[f * 2 + 1] = clamp16(blk[f * 2 + 1] + tr);
+  }
+}
+
 void k64_mixer_run_cpu(const k64_mixrec_t *r) {
   s16 blk[K64_MIXER_BLOCK * 2];
   for (u32 i = 0; i < K64_MIXER_BLOCK * 2; i++) blk[i] = 0;
@@ -563,6 +835,7 @@ void k64_mixer_run_cpu(const k64_mixrec_t *r) {
     r = k64_adpcm_run_cpu(r);
   }
   s32 dl = 0, dr = 0;
+  k64_mixrec_t pv[PV_WORK];                   // MIXPV: the table, advanced block by block
   for (;; r++) {
     if (r->src == 1) return;
     // RAMP: per-frame volume step for the next voice record
@@ -574,19 +847,27 @@ void k64_mixer_run_cpu(const k64_mixrec_t *r) {
       k64_dcache_writeback(out, r->frac * 4u);
       continue;
     }
-    const s16 *s = K64_KSEG0(r->src & 0x00FFFFFF);
-    u32 p = r->frac;
-    for (u32 f = r->start; f <= (u32)r->start + r->count1; f++, p += r->step) {
-      // 16.16 position: integer sample index and fraction (linear interpolation)
-      u32 i = p >> 16, x = p & 0xFFFF;
-      s32 v = (s32)(((s64)s[i] * 65536 + (s64)(s[i + 1] - s[i]) * (s32)x) >> 16);
-      s32 vl = r->vol_l + (s32)(f - r->start) * dl, vr = r->vol_r + (s32)(f - r->start) * dr;
-      // Q15 volume as vmulf, then the saturating sum into the block
-      s32 tl = clamp16((s32)(((s64)v * vl * 2 + 0x8000) >> 16));
-      s32 tr = clamp16((s32)(((s64)v * vr * 2 + 0x8000) >> 16));
-      blk[f * 2]     = clamp16(blk[f * 2] + tl);
-      blk[f * 2 + 1] = clamp16(blk[f * 2 + 1] + tr);
+    // MIXPV: every table voice over frames 0 .. n - 1, then a block further (as the RSP does)
+    if (r->src == 4) {
+      u32 b = r->w[2] >> 16, nv = (r->w[2] >> 8) & 0xFF, n1 = r->w[2] & 0xFF;
+      K64_ASSERT(nv && nv <= PV_MAX);
+      if (b == 0) {
+        const k64_mixrec_t *t = K64_KSEG0(r->w[1]);
+        for (u32 k = 0; k < (nv + 6) / 7 * 8; k++) pv[k] = t[k];
+      }
+      for (u32 k = 0; k < nv; k++) {
+        k64_mixrec_t *e = &pv[k / 7 * 8 + k % 7];
+        const u8 *h = (const u8 *)&pv[k / 7 * 8 + 7] + k % 7 * 2;
+        if (b - h[0] > (u32)(h[1] - h[0])) continue;   // outside its blocks
+        e->count1 = (u8)n1;
+        mix_record(e, 0, 0, blk);
+        u32 q = e->frac + K64_MIXER_BLOCK * e->step;
+        e->src += (q >> 16) * 2;
+        e->frac = (u16)q;
+      }
+      continue;
     }
+    mix_record(r, dl, dr, blk);
     // a RAMP applies to the next voice record only
     dl = dr = 0;
   }

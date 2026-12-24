@@ -30,6 +30,8 @@ static u32 glyph_clean;          // bytes of the buffer already written back fro
 static u32 glyph_color;          // palette slot of the last glyph
 static float glyph_xs = 1.f;     // k64_font_set_xscale: horizontal scale of the recorded glyphs
 static float glyph_px;           // ... about this x (the pivot)
+static float glyph_ys = 1.f;     // k64_font_set_scale: vertical scale, about glyph_py
+static float glyph_py;
 
 // 'K6F1' blob: this header, then the codepoint, glyph, kern and sheet tables at the offsets below.
 typedef struct {
@@ -160,10 +162,13 @@ static void open_batch(const k64_tex_t *t, u64 om, u64 cc, u32 blend, bool rot) 
   glyph_clean = b->used;
 }
 
-void k64_font_set_xscale(float xs, int pivot_x) { glyph_xs = xs; glyph_px = (float)pivot_x; }
+void k64_font_set_xscale(float xs, int pivot_x) { glyph_xs = xs; glyph_px = (float)pivot_x; glyph_ys = 1.f; glyph_py = 0.f; }
+void k64_font_set_scale(float xs, float ys, int pivot_x, int pivot_y) {
+  glyph_xs = xs; glyph_ys = ys; glyph_px = (float)pivot_x; glyph_py = (float)pivot_y;
+}
 
-// With an x scale set the batch holds rotated records (angle 0, sx = xs, sy = 1): the RSP draws them as two triangles.
-void k64__glyphs_open(const k64_tex_t *t, u64 om, u64 cc, u32 blend) { open_batch(t, om, cc, blend, glyph_xs != 1.f); }
+// With an x scale set the batch holds rotated records (angle 0, sx = xs, sy = ys): the RSP draws them as two triangles.
+void k64__glyphs_open(const k64_tex_t *t, u64 om, u64 cc, u32 blend) { open_batch(t, om, cc, blend, glyph_xs != 1.f || glyph_ys != 1.f); }
 void k64__glyphs_open_rot(const k64_tex_t *t, u64 om, u64 cc, u32 blend) { open_batch(t, om, cc, blend, true); }
 
 // Palette slot of rgba in the open batch (a new batch when the 16 slots are full); -1: no batch left.
@@ -197,8 +202,9 @@ void k64__glyphs_add(int x, int y, u32 w, u32 h, u32 s, u32 t, u32 rgba) {
   if (c < 0) return;
   k64_kgfx_sprites_t *a = b->open;
   if (b->rot) {                                                       // x scale: a rotated record, same place
-    float xs = glyph_xs, nx = glyph_px + ((float)x - glyph_px) * xs, nw = (float)w * xs;
-    k64__glyphs_add_rot(nx + nw * 0.5f, (float)y + (float)h * 0.5f, xs, 1.f, 0.f, s, t, w, h, rgba);
+    float xs = glyph_xs, ys = glyph_ys, nx = glyph_px + ((float)x - glyph_px) * xs, nw = (float)w * xs;
+    float ny = glyph_py + ((float)y - glyph_py) * ys, nh = (float)h * ys;
+    k64__glyphs_add_rot(nx + nw * 0.5f, ny + nh * 0.5f, xs, ys, 0.f, s, t, w, h, rgba);
     return;
   }
   if (b->used + sizeof(k64_kgfx_sprite_t) > b->cap) return;

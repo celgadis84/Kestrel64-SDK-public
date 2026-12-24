@@ -43,7 +43,7 @@ Bare-metal Nintendo 64 SDK: own RSP microcode (kgfx), direct RDP, a C library
 
 ## Compat and comparisons
 
-- [Porting libdragon games](PORTING-LIBDRAGON.md) · [tiny3d compat plan](COMPAT-PLAN.md) · [tiny3d A/B](TINY3D-AB.md) ·
+- [Porting libdragon games](PORTING-LIBDRAGON.md) · [tiny3d A/B](TINY3D-AB.md) ·
   [Geometry stress A/B](STRESS-AB.md)
 
 ## Plans

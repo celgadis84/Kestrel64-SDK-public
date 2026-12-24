@@ -18,6 +18,8 @@
     .equ VCACHE_COUNT,  32
     .equ INBUF_SIZE,    VCACHE_COUNT * 16
     .equ CMDBUF_SIZE,   256
+    .equ CMD_HALF,      CMDBUF_SIZE / 2     // CMD2: one buffer per call depth parity
+    .equ CMD_FLIP,      (0x800 + CMD_HALF) ^ (0x800 + CMDBUF_SIZE)  // cmdend of one half -> the other
 
     .data
     .org 0x000

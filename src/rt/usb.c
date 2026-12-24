@@ -48,7 +48,7 @@ K64_INLINE void pi_wr(u32 a, u32 v) { k64_pi_wait(); K64_REG(a) = v; }
 static k64_usb_cart_t cart;
 static bool inited;
 // 16-byte aligned (cache line) so writeback/invalidate never touches neighbouring data.
-static u8 frame[K64_USB_MAX + 16] K64_ALIGN(16);
+static u8 frame[K64_USB_RAW_MAX + 16] K64_ALIGN(16);
 
 // PI DMA RDRAM -> cart (len multiple of 8, dram 8-byte aligned).
 static bool pi_write(const void *dram, u32 cart_phys, u32 len) {
@@ -65,14 +65,16 @@ static bool pi_write(const void *dram, u32 cart_phys, u32 len) {
 }
 
 // ---- SC64 ---------------------------------------------------------------------------------
-static bool sc_cmd(u8 c, u32 d0, u32 d1, u32 *r0) {
+static bool sc_cmd2(u8 c, u32 d0, u32 d1, u32 *r0, u32 *r1) {
   pi_wr(SC_DATA0, d0); pi_wr(SC_DATA1, d1); pi_wr(SC_STATUS, c);
   u32 n = PI_TIMEOUT, st;
   while ((st = pi_rd(SC_STATUS)) & SC_BUSY) if (!n--) return false;
   if (st & SC_ERROR) return false;
   if (r0) *r0 = pi_rd(SC_DATA0);
+  if (r1) *r1 = pi_rd(SC_DATA1);
   return true;
 }
+static bool sc_cmd(u8 c, u32 d0, u32 d1, u32 *r0) { return sc_cmd2(c, d0, d1, r0, NULL); }
 
 static bool sc_detect(void) {
   pi_wr(SC_KEY, SC_KEY_RESET);
@@ -81,10 +83,11 @@ static bool sc_detect(void) {
   return pi_rd(SC_IDENT) == SC_IDENTIFIER;
 }
 
-static bool sc_send(u8 type, u32 padded) {
+// size = length in the packet header, padded = bytes moved by the PI DMA (a multiple of 8).
+static bool sc_send(u8 type, u32 size, u32 padded) {
   u32 r = 0, n = PI_TIMEOUT;
   if (!pi_write(frame, SC_BUFFER_PHYS, padded)) return false;
-  if (!sc_cmd(SC_CMD_USB_WRITE, SC_BUFFER_PHYS, ((u32)type << 24) | padded, NULL)) return false;
+  if (!sc_cmd(SC_CMD_USB_WRITE, SC_BUFFER_PHYS, ((u32)type << 24) | size, NULL)) return false;
   // Wait until the firmware has pushed the packet to the host.
   do {
     if (!sc_cmd(SC_CMD_USB_WRITE_STATUS, 0, 0, &r)) return false;
@@ -93,26 +96,27 @@ static bool sc_send(u8 type, u32 padded) {
   return false;
 }
 
-// Result of the read-status command: DATA0 bits 31 busy, 30..24 type, 23..0 length.
+// Result of the read-status command, as UNFLoader's own cart library reads it (that code runs
+// on hardware): DATA0 bit 31 = busy, bits 7..0 = datatype; DATA1 bits 23..0 = length.
 static bool sc_pending(u8 *type, u32 *len) {
-  u32 r;
-  if (!sc_cmd(SC_CMD_USB_READ_STATUS, 0, 0, &r)) return false;
-  if ((r & SC_USB_BUSY) || !(r & 0xFFFFFF)) return false;
-  if (type) *type = (u8)((r >> 24) & 0x7F);
-  if (len) *len = r & 0xFFFFFF;
+  u32 r0, r1;
+  if (!sc_cmd2(SC_CMD_USB_READ_STATUS, 0, 0, &r0, &r1)) return false;
+  if ((r0 & SC_USB_BUSY) || !(r1 & 0xFFFFFF)) return false;
+  if (type) *type = (u8)(r0 & 0xFF);
+  if (len) *len = r1 & 0xFFFFFF;
   return true;
 }
 
 // ---- 64drive ------------------------------------------------------------------------------
 static bool ci_detect(void) { return pi_rd(CI_MAGIC) == CI_MAGIC_UDEV; }
 
-static bool ci_send(u8 type, u32 padded) {
+static bool ci_send(u8 type, u32 size, u32 padded) {
   pi_wr(CI_COMMAND, CI_CMD_ROM_WRITE_ON);
   bool ok = pi_write(frame, CI_STAGE_PHYS, padded);
   pi_wr(CI_COMMAND, CI_CMD_ROM_WRITE_OFF);
   if (!ok) return false;
   pi_wr(CI_USBP0R0, CI_STAGE_PHYS >> 1);
-  pi_wr(CI_USBP1R1, ((u32)type << 24) | padded);
+  pi_wr(CI_USBP1R1, ((u32)type << 24) | size);
   pi_wr(CI_USBCOMSTAT, CI_USB_WRITE);
   u32 n = PI_TIMEOUT;
   while ((pi_rd(CI_USBCOMSTAT) & 0x0F) == CI_USB_BUSY) if (!n--) return false;
@@ -144,15 +148,24 @@ bool k64_usb_write(u8 type, const void *buf, u32 len) {
     frame[4] = (u8)(n >> 24); frame[5] = (u8)(n >> 16); frame[6] = (u8)(n >> 8); frame[7] = (u8)n;
     for (u32 i = 0; i < n; i++) frame[8 + i] = s[i];
     for (u32 i = 8 + n; i < padded; i++) frame[i] = 0;
-    if (!(cart == K64_USB_SC64 ? sc_send(type, padded) : ci_send(type, padded))) return false;
+    if (!(cart == K64_USB_SC64 ? sc_send(type, padded, padded) : ci_send(type, padded, padded))) return false;
     s += n; len -= n;
   } while (len);
   return true;
 }
 
+bool k64_usb_send(u8 datatype, const void *buf, u32 len) {
+  if (!cart || len > K64_USB_RAW_MAX || !len) return false;
+  const u8 *s = buf;
+  u32 padded = (len + 7) & ~7u;
+  for (u32 i = 0; i < len; i++) frame[i] = s[i];
+  for (u32 i = len; i < padded; i++) frame[i] = 0;
+  return cart == K64_USB_SC64 ? sc_send(datatype, len, padded) : ci_send(datatype, len, padded);
+}
+
 bool k64_usb_poll(void) { return cart == K64_USB_SC64 && sc_pending(NULL, NULL); }
 
-u32 k64_usb_read(u8 *type, void *buf, u32 max) {
+static u32 usb_read_any(u8 *type, void *buf, u32 max) {
   u8 t; u32 len;
   if (cart != K64_USB_SC64 || !sc_pending(&t, &len)) return 0;
   if (len > 8192) len = 8192;                       // size of the cart buffer
@@ -170,3 +183,7 @@ u32 k64_usb_read(u8 *type, void *buf, u32 max) {
   if (type) *type = t;
   return c;
 }
+
+u32 k64_usb_read(u8 *type, void *buf, u32 max) { return usb_read_any(type, buf, max); }
+
+u32 k64_usb_recv(u8 *datatype, void *buf, u32 max) { return usb_read_any(datatype, buf, max); }

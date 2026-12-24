@@ -49,6 +49,13 @@ k64_tv_t k64_tv_type(void) {
   return t <= 2 ? (k64_tv_t)t : K64_TV_NTSC;
 }
 
+// Start of the next vertical blank, or 40 ms when the VI does not scan at all (registers at 0: V_CURRENT stands still).
+static void vblank_bounded(void) {
+  u32 t = k64_count();
+  while ((VI_V_CURRENT & ~1u) == 2) if (k64_count() - t > K64_COUNT_HZ / 25) return;
+  while ((VI_V_CURRENT & ~1u) != 2) if (k64_count() - t > K64_COUNT_HZ / 25) return;
+}
+
 void k64_vi_wait_vblank(void) {
   // V_CURRENT counts half-lines; line 2 is the start of the vertical blank interval as
   // programmed by the tables above (V_INTR convention). Wait for a fresh arrival.
@@ -113,7 +120,8 @@ void k64_display_init(const k64_display_cfg_t *cfg) {
     // Buffers bigger than 320x240x16bpp (high-resolution modes) go to the Expansion Pak's RAM when there is one (the heap zone's
     // extra region), leaving the framebuffer bank and the Z / texture banks of the 4 MB layout untouched.
     if (size > slot_size[i]) {
-      bool ext = size > 320u * 240u * 2u && k64_mem_total() > 0x400000u;
+      // (a program that gave that heap to malloc at boot still has the framebuffer zone)
+      bool ext = size > 320u * 240u * 2u && k64_mem_total() > 0x400000u && k64_mem_largest_free(K64_ZONE_HEAP) >= size + 64;
       slot[i] = k64_mem_alloc(ext ? K64_ZONE_HEAP : K64_ZONE_FB, size, 64);
       slot_size[i] = size;
     }
@@ -145,16 +153,26 @@ void k64_display_init(const k64_display_cfg_t *cfg) {
   // Leaving interlace: the VI interrupt (MI bit 3) only serves the per-field origin swap.
   if (k64_vi_interlaced && !ilace) MI_MASK = MI_MASK_CLR(3);
   k64_vi_interlaced = ilace;
-  VI_CTRL = 0;                                  // blank while reprogramming
+  // Never with a line being fetched: switched on or over in the middle of a frame the VI can lose its place and stay
+  // that way until the next power-on (console, 2026-12-16: black picture or the same 64 bytes over and over, with the program
+  // and its music running). So: stop the fetch at a vertical blank, program everything and start the sync with no picture
+  // (H_VIDEO = 0, final filter mode), and open the picture at a later vertical blank.
+  vblank_bounded();
+  VI_H_VIDEO = 0;
+  vblank_bounded();
+  VI_CTRL = 0;
   VI_ORIGIN = K64_PHYS(surf[0].pixels);
   VI_WIDTH = cfg->width;
   VI_V_INTR = 2;
-  VI_V_CURRENT = 0;                             // write clears VI interrupt
-  for (int i = 0; i < 7; i++) VI_REGS[5 + i] = t[i];
+  for (int i = 0; i < 7; i++) VI_REGS[5 + i] = i == 4 ? 0 : t[i];   // 4: H_VIDEO
   if (ilace) VI_V_SYNC = t[1] & ~1u;            // V_SYNC is lines - 1: interlace is odd
   VI_X_SCALE = (cfg->width * 1024u) / 640u;     // 320 -> 0x200, 640 -> 0x400, others stretched
   VI_Y_SCALE = (lines * 1024u) / 240u;          // 240 -> 0x400, 480 -> 0x800
+  VI_V_CURRENT = 0;                             // write clears VI interrupt
   VI_CTRL = vi_ctrl;
+  vblank_bounded();
+  vblank_bounded();
+  VI_H_VIDEO = t[4];
   if (ilace) {
     set_field_origins(K64_PHYS(surf[0].pixels), stride, field_lines);
     // V_BURST per field: only MPAL alternates it (see mpal_vburst), the others keep the table value.
@@ -255,6 +273,7 @@ void k64_display_set_filters(bool antialias, bool dither_filter) {
   c |= antialias ? (VI_AA_FULL | VI_DIVOT) : VI_AA_RESAMPLE;
   if ((c & 3) == VI_TYPE_16 && dither_filter) c |= VI_DEDITHER;
   vi_ctrl = c;
+  vblank_bounded();   // a filter change in the middle of a frame can hang the VI too
   VI_CTRL = c;
 }
 

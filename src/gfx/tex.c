@@ -367,6 +367,19 @@ static u32 shift_field(int s) { return s >= 0 ? (u32)s : (u32)(16 + s); }
 
 u32 k64_lm_load_cmds(u64 *o, u32 tile, u32 tmem, u32 pal, const k64_tex_t *t, int shift_s, int shift_t) {
   u32 n = 0;
+  if (!t->tlut_count) {                                // RGBA16 page (k64world --lm-duo): no palette
+    u32 ln = t->line_bytes / 8;
+    o[n++] = k64_rdpc_sync_tile();
+    o[n++] = k64_rdpc_tex_image(t->fmt, t->siz, t->width, K64_PHYS(t->pixels));
+    o[n++] = k64_rdpc_set_tile(t->fmt, t->siz, ln, tmem / 8, LOAD_TILE, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    o[n++] = k64_rdpc_sync_load();
+    o[n++] = k64_rdpc_load_tile(LOAD_TILE, 0, 0, (t->width - 1) * 4, (t->height - 1) * 4);
+    o[n++] = k64_rdpc_sync_pipe();
+    o[n++] = k64_rdpc_set_tile(t->fmt, t->siz, ln, tmem / 8, tile, 0, 0, 0, log2_ceil(t->height),
+                               shift_field(shift_t), 0, 0, log2_ceil(t->width), shift_field(shift_s));
+    o[n++] = k64_rdpc_tile_size(tile, 0, 0, (t->width - 1) * 4, (t->height - 1) * 4);
+    return n;
+  }
   o[n++] = k64_rdpc_sync_tile();
   tlut_loaded = 0;                                     // bank `pal` may be the one a resident CI4 texture uses
   // palette: 16 entries, quadrupled by the load, in bank `pal` of the CI4 palette area

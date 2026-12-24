@@ -12,6 +12,7 @@
 #define SQR_N   64
 #define SAW_N   100
 #define DRUM_N  3000
+#define LNG_N   4096                       // whole-list check: a loop of at least 4 blocks at step 4
 #define ADPCM_RECS 40                      // per ADPCM voice: <= 10 groups, <= 3 parts (organ loop 240)
 #define MAXREC     (K64_MIXER_VOICES * ((FRAMES + 127) / 128) * 2 + (FRAMES + 127) / 128 + 1 + 2 * ADPCM_RECS + 1)
 
@@ -19,6 +20,7 @@ static s16 sine[SINE_N + 1] K64_ALIGN(16);
 static s16 sqr[SQR_N + 1] K64_ALIGN(16);
 static s16 saw[SAW_N + 1] K64_ALIGN(16);
 static s16 drum[DRUM_N + 1] K64_ALIGN(16);
+static s16 lng[LNG_N + 1] K64_ALIGN(16);
 static k64_mixrec_t recs[MAXREC] K64_ALIGN(16);
 static s16 rsp_out[FRAMES * 2] K64_ALIGN(16);
 static u64 list_buf[24] K64_ALIGN(16);
@@ -63,6 +65,9 @@ static void make_samples(void) {
     drum[i] = (s16)(((s32)(seed >> 16) - 32768) * env >> 15);
   }
   drum[DRUM_N] = 0;
+  for (u32 i = 0; i < LNG_N; i++) lng[i] = (s16)(sine[(i * 5) & (SINE_N - 1)] / 2 + saw[i % SAW_N] / 4);
+  lng[LNG_N] = lng[0];
+  k64_dcache_writeback(lng, sizeof lng);
   k64_dcache_writeback(sine, sizeof sine);
   k64_dcache_writeback(sqr, sizeof sqr);
   k64_dcache_writeback(saw, sizeof saw);
@@ -102,6 +107,48 @@ static void sequence(u32 tick) {
   if (tick % 96 == 70) k64_voice_volume(&v[6], 0, 0, 12345);
 }
 
+// Whole-list check (not played): a second mixer whose voices loop on long samples, so its lists
+// take the whole-list build with a MIXPV table (the voices above loop on short waveforms and
+// are built block by block). Every buffer: RSP == CPU reference, and the same output and voice
+// state as the block by block build of the same voices (k64_mixer_build_ex with a tick).
+static k64_mixer_t pvmix, pvsnap;
+static k64_mixrec_t pvrecs[MAXREC] K64_ALIGN(16), refrecs[MAXREC] K64_ALIGN(16);
+static s16 pvbuf[FRAMES * 2] K64_ALIGN(16), refbuf[FRAMES * 2] K64_ALIGN(16), pvrsp[FRAMES * 2];
+// its ADPCM voices (several groups per list: multi-group decode records) and copies of their
+// decoders for the block by block build
+static k64_adpcm_voice_t pvdec[2], refdec[2];
+
+static void ref_tick(void *ctx, u32 frame, u32 n) { (void)ctx; (void)frame; (void)n; }
+
+static void pv_sequence(u32 tick) {
+  k64_voice_t *v = pvmix.v;
+  if (tick == 0)
+    for (u32 k = 0; k < 6; k++)
+      k64_voice_play(&v[k], lng, LNG_N, 0, 0x6000 + k * 0x6800, (s16)(2500 + k * 300), (s16)(3000 - k * 250));
+  // a ramp (its voice leaves the table while it lasts), a one-shot that stops inside a list, a
+  // loop of 2048 samples at the fastest step (wraps inside a list)
+  if (tick % 7 == 3) k64_voice_volume(&v[2], (s16)(1000 + tick % 2000), 2000, 300);
+  if (tick % 9 == 0) k64_voice_play(&v[6], drum, DRUM_N, K64_NO_LOOP, 0x13000, 3000, 2000);
+  if (tick % 13 == 0) k64_voice_play(&v[7], lng, LNG_N, LNG_N - 2048, 0x3F000, 2000, 2000);
+  if (tick % 11 == 0) k64_voice_play_adpcm(&v[8], &pvdec[0], &pluck_a, 0x28000 + tick % 5 * 0x1000, 2500, 1500);
+  if (tick % 50 == 1) k64_voice_play_adpcm(&v[9], &pvdec[1], &organ_a, 0x21000, 1500, 2500);
+}
+
+// The block by block build of a copy of pvmix decodes into copies of its decoders.
+static void pv_snapshot(void) {
+  pvsnap = pvmix;
+  for (u32 k = 0; k < K64_MIXER_VOICES; k++) {
+    k64_adpcm_voice_t *d = pvmix.v[k].adpcm;
+    if (!d) continue;
+    k64_adpcm_voice_t *c = &refdec[d - pvdec];
+    *c = *d;
+    c->self = K64_PHYS(c);
+    c->mirror = K64_PHYS(&c->ring[K64_ADPCM_RING]);
+    pvsnap.v[k].adpcm = c;
+    pvsnap.v[k].data = c->ring;
+  }
+}
+
 int main(void) {
   k64_display_init(&(k64_display_cfg_t){ .width = 320, .height = 240, .bpp = K64_BPP16, .buffers = 2 });
   k64_rdp_init();
@@ -119,6 +166,7 @@ int main(void) {
   k64_mat4_mul(&viewproj, &proj, &view);
 
   u32 tick = 0, ok = 0, bad = 0, nrec = 0, rsp_us = 0, cpu_us = 0, tris = 0;
+  u32 pv_lists = 0, pv_bad = 0, ab_bad = 0, pv_decrecs = 0, pv_multi = 0;
   for (u32 frame = 0;; frame++) {
     k64_pad_poll_start();
     const k64_surface_t *fb = k64_display_acquire();
@@ -133,10 +181,15 @@ int main(void) {
     k64_kgfx_viewport(&l, &vp);
     k64_kgfx_geommode(&l, K64_TRI_SHADE | K64_TRI_Z, 0, K64_KGFX_CULL_BACK);
     s16 *buf = k64_audio_next();
+    u32 npv = 0;
     if (buf) {
+      pv_sequence(tick);
       sequence(tick++);
       nrec = k64_mixer_build(&mixer, recs, MAXREC, buf, FRAMES);
       k64_kgfx_audio(&l, recs);
+      pv_snapshot();
+      npv = k64_mixer_build(&pvmix, pvrecs, MAXREC, pvbuf, FRAMES);
+      k64_kgfx_audio(&l, pvrecs);
     }
     k64_mat4_t ry, rx, model, mvp, sc, m;
     k64_mat4_rotate_y(&ry, frame * 0.03f);
@@ -175,6 +228,30 @@ int main(void) {
                    first, rsp_out[first], buf[first]);
       } else ok++;
       k64_audio_submit(buf);
+
+      // whole-list check: RSP == CPU, and == the block by block build (output and voice state)
+      for (u32 i = 0; i < npv; i++) if (pvrecs[i].src == 4) { pv_lists++; break; }
+      k64_dcache_invalidate(pvbuf, sizeof pvbuf);
+      for (u32 i = 0; i < FRAMES * 2; i++) pvrsp[i] = pvbuf[i];
+      k64_mixer_run_cpu(pvrecs);
+      k64_mixer_build_ex(&pvsnap, refrecs, MAXREC, refbuf, FRAMES, ref_tick, NULL);
+      k64_mixer_run_cpu(refrecs);
+      u32 dp = 0, da = 0;
+      for (u32 i = 0; i < FRAMES * 2; i++) { dp += pvrsp[i] != pvbuf[i]; da += pvrsp[i] != refbuf[i]; }
+      for (u32 k = 0; k < K64_MIXER_VOICES; k++) {
+        const k64_voice_t *a = &pvmix.v[k], *b = &pvsnap.v[k];
+        da += a->on != b->on || (a->on && (a->idx != b->idx || a->frac != b->frac ||
+                                           a->vol_l != b->vol_l || a->vol_r != b->vol_r));
+        // a playing ADPCM voice: the same decoder position (after a one-shot ended, the whole
+        // list build has asked for groups up to the list's end: not compared)
+        if (a->on && a->adpcm && b->adpcm)
+          da += a->adpcm->dec != b->adpcm->dec || a->adpcm->src != b->adpcm->src ||
+                a->adpcm->rd != b->adpcm->rd || a->left != b->left;
+      }
+      for (u32 i = 0; i < npv; i++) pv_decrecs += pvrecs[i].src == 2;
+      for (u32 i = 0; i < npv && pvrecs[i].src == 2; i++) pv_multi += (pvrecs[i].w[1] >> 24) >= 16;
+      if (dp) { pv_bad++; k64_printf("[11] tick %u whole-list RSP != CPU: %u samples\n", tick, dp); }
+      if (da) { ab_bad++; k64_printf("[11] tick %u whole-list != block by block: %u\n", tick, da); }
     }
 
     // scope: the last RSP buffer, one column per 2 frames (L green, R red)
@@ -194,11 +271,14 @@ int main(void) {
     k64_text_printf(8, 196, 0xFFE040FF, "cpu mix %4u us  recs %u", cpu_us, nrec);
     k64_text_printf(8, 208, bad ? 0xFF4040FF : 0x40FF40FF, "rsp == cpu: %u ok  %u bad", ok, bad);
     k64_text_printf(8, 220, 0xFFE040FF, "buffers %u", tick);
+    k64_text_printf(8, 172, (pv_bad | ab_bad) ? 0xFF4040FF : 0x40FF40FF, "whole list %u: %u bad  %u != blocks",
+                    pv_lists, pv_bad, ab_bad);
     k64_pad_poll_end();
     k64_rdp_wait_idle();
     k64_display_show(fb);
     if ((frame & 63) == 63)
-      k64_printf("[11] frame %u buffers %u ok %u bad %u task %u us cpu %u us recs %u tris %u\n",
-                 frame, tick, ok, bad, rsp_us, cpu_us, nrec, tris);
+      k64_printf("[11] frame %u buffers %u ok %u bad %u task %u us cpu %u us recs %u tris %u"
+                 " mixpv %u bad %u ab %u dec %u multi %u\n",
+                 frame, tick, ok, bad, rsp_us, cpu_us, nrec, tris, pv_lists, pv_bad, ab_bad, pv_decrecs, pv_multi);
   }
 }

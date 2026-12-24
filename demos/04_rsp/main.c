@@ -241,7 +241,16 @@ static void run_tri_test(u32 seed, tstats_t *st) {
   cmp_tris(st, got, ref_buf, ngot / TRI_WORDS);
 }
 
+// FNV-1a of every RSP triangle word: a bit-exact fingerprint of the setup / clip output, so a
+// ucode change can be checked for identical RDP commands (the tolerances below would hide it).
+static u32 g_trihash = 0x811C9DC5u, g_triwords;
+
 static void cmp_tris(tstats_t *st, const u64 *got, const u64 *ref, u32 n) {
+  for (u32 w = 0; w < n * TRI_WORDS; w++) {
+    u64 v = got[w];
+    for (int b = 0; b < 8; b++) g_trihash = (g_trihash ^ (u8)(v >> (56 - 8 * b))) * 0x01000193u;
+  }
+  g_triwords += n * TRI_WORDS;
   for (u32 t = 0; t < n; t++) {
     const u64 *a = got + t * TRI_WORDS, *b = ref + t * TRI_WORDS;
     st->tris++;
@@ -1329,6 +1338,8 @@ int main(void) {
                && ts.shade <= 1024 && ts.shade_d <= 4096 && ts.tex <= 0x40000 && ts.tex_d <= 0x40000
                && ts.texw <= 0x80000 && ts.z <= 0x1000 && ts.z_d <= 0x2000;
   k64_printf("[04] triangle setup -> %s\n", tpass ? "PASS" : "FAIL");
+  k64_printf("[04] setup rsp words %u hash %08x\n", g_triwords, g_trihash);
+  g_trihash = 0x811C9DC5u, g_triwords = 0;
 
   tstats_t cs = { 0 };
   vstats_t vs = { 0 };
@@ -1342,17 +1353,21 @@ int main(void) {
       "shade %d/%d tex %d/%d w %d z %d/%d (span %d/256 steps)\n",
       cs.cut, cs.rejected, cs.tris, cs.slivers, cs.hdr_bad, cs.count_bad, cs.edge, cs.slope, cs.xend, cs.shade,
       cs.shade_d, cs.tex, cs.tex_d, cs.texw, cs.z, cs.z_d, cs.z_span);
-  // Clipped vertices: clip within 16 lsb, screen 1 s13.2 unit, z 4, color and st 2 (both
-  // truncate). Setup with the RSP's own vertices: stage B tolerances, except edges are judged
-  // by the X error at the edge end (<= 1/16 px), z base 1/8 step and the z error at the far
-  // side of the polygon (<= 128 steps): guard-band triangles span up to 4x the screen,
+  // Clipped vertices: clip within 16 lsb, screen 1 s13.2 unit, z 8, color and st 2 (both
+  // truncate). z: t comes from the vector reciprocal (D normalised to 17 bits, one Newton
+  // step), +-2 lsb of 0.16 against an exact division, which shows as up to 7 z steps on
+  // vertices cut right at the near plane (4 with the old restoring division).
+  // Setup with the RSP's own vertices: stage B tolerances, except edges are judged by the X
+  // error at the edge end (<= 1/16 px), z base 1/8 step and the z error at the far side of the
+  // polygon (<= 128 steps): guard-band triangles span up to 4x the screen,
   // near-horizontal edges have slopes of 100 px/line and near the near plane z changes by
   // ~2000 steps per pixel, where the 15-16 bit 1/NZ' (~4e-5 relative) shows.
   bool cpass = cs.cut > 0 && cs.tris > 0 && vs.n > 0 && cs.hdr_bad == 0 && cs.count_bad == 0 &&
-               vs.clip <= 16 && vs.scr <= 1 && vs.z <= 4 && vs.color <= 2 && vs.st <= 2 &&
+               vs.clip <= 16 && vs.scr <= 1 && vs.z <= 8 && vs.color <= 2 && vs.st <= 2 &&
                cs.edge <= 256 && cs.xend <= 0x1000 && cs.shade <= 1024 && cs.shade_d <= 4096 &&
                cs.tex <= 0x40000 && cs.tex_d <= 0x40000 && cs.texw <= 0x80000 && cs.z <= 0x2000 && cs.z_span <= 0x8000;
   k64_printf("[04] clipping -> %s\n", cpass ? "PASS" : "FAIL");
+  k64_printf("[04] clip rsp words %u hash %08x\n", g_triwords, g_trihash);
 
   u32 lbad = 0, lchecked = 0;
   s32 lmaxf = 0;

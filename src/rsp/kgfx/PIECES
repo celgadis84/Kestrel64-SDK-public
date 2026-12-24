@@ -39,6 +39,7 @@ section | sprites
 section | gbi
 section | runtime
 
+piece | CMD2     |               |                 | two 128-byte command buffers, one per call depth parity: RET resumes the caller's buffered commands with no DMA (CALL / RET refetch), plain refills fetch 128 bytes
 piece | CULL     |               | GBIRES AUTOSYNC | CULL command: bounding-volume test, skips a CALL / the rest of a list (kgfx/cull.S)
 piece | GBIRES   |               | AUTOSYNC        | ported GBI code: no CULL, its IMEM holds partial LIGHT loads and the GBI light colour
 piece | GBIGEOM  | GBIRES        | TRI4 VTX12      | GBI GEOM resident: an unchanged one costs no overlay load
@@ -65,6 +66,7 @@ piece | QUADTRAP | QUADDIAG      | LAZYTEX         | TRI w1 bits 31 + 30 = affin
 piece | XBUS     |               |                 | the RDP reads the commands from the OUTBUF halves in DMEM (DPC_STATUS XBUS): no output DMA, no RDRAM ring traffic; the RSP waits for the RDP each half (docs/XBUS.md)
 piece | NOCOLIDX |               | VTX12 XBUS      | no COL / colour-indexed / interleaved VTX (count 0 and flag bits ignored): ~112 B of resident IMEM for RAWRUN
 piece | RAWRUN   | NOCOLIDX      |                 | opcode 0x17 = a run of n raw RDP commands in the next list slots, copied from CMDBUF (one dispatch for a lightmap patch's SYNC_TILE / SET_TILE / SET_TILE_SIZE), skipped with the patch's triangles when a test triangle clearly faces away; no TEXGEN
+piece | SCRTRI   |               | VTX12                  | SCRTRI: triangles already in screen space (2D layers, CPU-projected effects) straight to the triangle setup; takes PARTICLES' opcode and overlay entry (kgfx/scrtri.S)
 
 preset | std      | CULL GBICC                  | the standard libk64
 preset | libultra | GBIRES GBIVTX GBICC         | code ported from GBI display lists
@@ -73,6 +75,7 @@ preset | libultra | GBIRES GBIVTX GBICC         | code ported from GBI display l
 # in bits 14..12; the RSP PC has 12 bits, so jr ignores them). Each overlay is entered at OVL_SLOT.
 op | 0x10 | -          | ovl_stub + (16 << 10)         | PARTICLES (particle overlay)
 op | 0x10 | VTX12      | cmd_col12                     | VTX12: COL12 in place of PARTICLES
+op | 0x10 | SCRTRI     | ovl_stub + (16 << 10)         | SCRTRI (overlay, in place of PARTICLES)
 op | 0x11 | -          | cmd_mtx                       | MTX
 op | 0x12 | -          | cmd_vtx                       | VTX (patched to ovl_stub while VTX is not resident)
 op | 0x13 | -          | cmd_tri                       | TRI

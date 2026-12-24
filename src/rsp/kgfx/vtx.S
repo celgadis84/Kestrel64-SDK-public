@@ -32,7 +32,11 @@ cmd_vtx:
     srl     $t0, w0, 24                 // RAWRUN shares VTX's entry (ovl_load sets both): op 0x17?
     xori    $t0, $t0, 0x17
     beqz    $t0, rawrun
+.ifdef VTX12
     nop
+.else
+    srl     vcount, w0, 8               // (delay slot: rawrun's first instruction rewrites $t3)
+.endif
 .endif
 .ifdef VTX12
     // VTX12: w0 = op | (count - 1) << 20 | dest << 16 | count * 12 (the game's own word),
@@ -45,7 +49,9 @@ cmd_vtx:
     andi    vdest, vdest, 0xF           // dest
     andi    $t8, w1, 7                  // input offset (the DMA rounds the address down)
 .else
+.ifndef RAWRUN
     srl     vcount, w0, 8
+.endif
     andi    vcount, vcount, 0xFF        // count
 .ifdef NOCOLIDX
     beqz    vcount, cmd_next            // no COL
@@ -155,8 +161,7 @@ rawrun:
     vmadh   $v7, $v5, $v6[1]
     lw      $t7, CULLMODE($zero)
     bnez    $t4, rr_copy                // a vertex past near / far / the guard band: no test
-    nop
-    mfc2    $t6, $v7[0]
+    mfc2    $t6, $v7[0]                 // (delay slot: rr_copy does not read $t6)
     bgez    $t7, rr_copy                // back faces not culled
     slti    $t6, $t6, RR_FACE_MIN
     bnez    $t6, rr_copy
@@ -921,7 +926,9 @@ texgen_loop:
 .endif
 .else
 .ifdef RAWRUN
+.ifndef SLIVREJ
     .space 32                   // RAWRUN: texgen out (-148), raw run in (+124)
+.endif                          // (SLIVREJ: no pad, the slot is then the size of sprites / cold, 0x478 bytes)
 .else
     .space 40                   // pad: the slot is the size of its largest overlay (sprites)
 .endif

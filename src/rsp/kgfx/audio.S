@@ -14,6 +14,11 @@
 // except past its end, so no saturated lane is carried forward).
 // Lanes hold 4 frames as L R L R ...: llv puts samples i, i+1 in a lane pair, [0q]/[1q]
 // duplicate them into both channels of the frame.
+// MIXPV (src = 4): the list's persistent voices, a table of voice records (frames 0..127,
+// position at the block's start) mixed here as segments of n frames (w2: block index << 16 |
+// voices << 8 | n - 1), then advanced by 128 frames (frac += 128 * step, src += 2 * carry)
+// and written to the work table (w3). Block 0 reads the table w1 (in the list, never
+// written: the list runs again on the CPU), later blocks the work table.
     .equ OUTB,      0x100           // mix block: 128 frames x 4 B
     .equ SRCBUF,    0x300           // source samples of one segment (up to 0x760)
     .equ AUDTMP,    0x760           // 16 B frac lanes, 16 B lane indices (init), then sample addresses
@@ -59,9 +64,14 @@
     .def agrp   $t8             // groups left - 1
     .def aout   $fp             // OUTB group
     .def aprev  $t5             // gather loop: where the previous group's sum goes (AUDTMP before the first)
+    .def apvrd  $s6             // MIXPV: next table chunk to read (RDRAM)
+    .def apvwr  $s7             // MIXPV: where the chunk being mixed is written back (work table)
+    .def apvn   $a0             // MIXPV: voices left << 8 | n - 1
+    .def apvsv  $a1             // MIXPV: the list's read pointer to resume at; 0 outside MIXPV
     .overlay audio, OVL_SLOT
 audio_main:
     move    arec, w1                    // next record chunk in RDRAM
+    li      apvsv, 0                    // not in a MIXPV (segments return to aud_next)
     li      aptr, SEGBUF + SEGBUF_SIZE  // read pointer = end: fetch first
     vor     avOne, vzero, vconst[1]
     vor     avOnes, vzero, vconst[7]
@@ -93,7 +103,7 @@ aud_have:
     lhu     afrac, 8(aptr)              // frac (BLOCK: frames)
     lbu     astart, 10(aptr)            // start
     lbu     alast, 11(aptr)             // count - 1
-    sltiu   $t4, ahdr, 4                // 0 BLOCK, 1 END, 3 RAMP
+    sltiu   $t4, ahdr, 5                // 0 BLOCK, 1 END, 3 RAMP, 4 MIXPV
     bnez    $t4, aud_ctl
     addiu   aptr, aptr, 16
     llv     avVol[0], -4(aptr)
@@ -215,24 +225,24 @@ aud_gather:
     vmadn   avJ, avOne, avA[0q]
     lhu     $t2, 24(atmp)
     vand    avVolM, avVol, avMask       // lanes outside the segment: volume 0
-    lhu     $t3, 28(atmp)
     vmadm   avI, vzero, vzero[0]
+    lhu     $t3, 28(atmp)
     sqv     avO[0], 0(aprev)            // group g-1's sum
     vaddc   avF, avF, avInc[0]          // group g+1's fractions
-    lqv     avO[0], 0(aout)
     vaddc   avFa, avFa, avInc[0]        // group g+2: fractions, carry into the sample index
     llv     avA[0], 0($t0)              // group g+1's samples (past the last group: harmless reads)
     vadd    avP, avP, avIncI[0]         // (vadd adds VCO, clears it)
     llv     avA[4], 0($t1)
     vmulf   avI, avI, avVolM
-    llv     avA[8], 0($t2)
-    vxor    avNF, avF, avOnes
-    llv     avA[12], 0($t3)
+    lqv     avO[0], 0(aout)
     vor     avVol, avVn, vzero
+    llv     avA[8], 0($t2)
+    llv     avA[12], 0($t3)
+    vxor    avNF, avF, avOnes
     move    aprev, aout
     vadd    avB, avP, avP
-    addiu   aout, aout, 16
     vadd    avVn, avVn, avD4
+    addiu   aout, aout, 16
     addiu   agrp, agrp, -1
     vadd    avO, avO, avI
     // groups left: more than one -> full mask; the last one -> lanes up to the last frame
@@ -241,13 +251,17 @@ aud_gather:
     sqv     avB[0], 16(atmp)            // group g+2's addresses
     beqz    agrp, aud_gather
     vand    avMask, avOnes, avHi        // (also runs on exit: harmless)
-    j       aud_next
+    bnez    apvsv, aud_pv_ret           // a MIXPV voice: advance it, next one
     sqv     avO[0], 0(aprev)            // the last group's sum
+    j       aud_next
+    nop
 
 aud_ctl:
     addiu   $t5, ahdr, -3
     beqz    $t5, aud_ramp
     sll     ablen, ablen, 2             // BLOCK: frames * 4 bytes
+    addiu   $t5, ahdr, -4
+    beqz    $t5, aud_pv
     addiu   $t5, ahdr, -2
     beqz    $t5, aud_fx
     nop
@@ -281,6 +295,85 @@ aud_fx:
     li      $t1, 0x1000 + OVL_SLOT
     j       ovl_dma
     li      $ra, OVL_SLOT
+
+// MIXPV: the persistent voices' table, each voice a segment of frames 0 .. n - 1 (through
+// aud_have, which returns to aud_pv_ret), advanced by 128 frames and written to the work table.
+aud_pv:
+    lw      apvwr, -4(aptr)             // work table
+    lhu     $t1, -8(aptr)               // block index
+    bnez    $t1, aud_pv_go
+    move    apvrd, apvwr                // later blocks read the work table
+    lw      apvrd, -12(aptr)            // block 0: the table in the list
+aud_pv_go:
+    lw      apvn, -8(aptr)              // block << 16 | voices << 8 | n - 1
+    move    apvsv, aptr                 // the list position, back after the table
+aud_pv_chunk:
+    move    dram, apvrd
+    li      dmem, SEGBUF
+    jal     dma_read
+    li      dlen, SEGBUF_SIZE - 1
+    addiu   apvrd, apvrd, SEGBUF_SIZE
+    li      aptr, SEGBUF
+aud_pv_rec:
+    // the entry's blocks (first, last) in the chunk header: 2 bytes per entry at SEGBUF + 112
+    addiu   $t0, aptr, -SEGBUF
+    srl     $t0, $t0, 3
+    lbu     $t1, SEGBUF + 112($t0)
+    lbu     $t2, SEGBUF + 113($t0)
+    srl     $t3, apvn, 16
+    subu    $t3, $t3, $t1
+    subu    $t2, $t2, $t1
+    sltu    $t2, $t2, $t3               // block - first > last - first (unsigned): not in it
+    beqz    $t2, aud_have
+    sb      apvn, 11(aptr)              // count1 = n - 1 (start 0 in the table)
+    addiu   aptr, aptr, 16              // outside its blocks: not mixed, not advanced
+aud_pv_cnt:
+    addiu   apvn, apvn, -256
+    srl     $t2, apvn, 8
+    andi    $t2, $t2, 0xFF
+    beqz    $t2, aud_pv_last
+    li      $t0, SEGBUF + 112           // 7 entries per chunk, then the header
+    bne     aptr, $t0, aud_pv_rec
+    nop
+    jal     aud_pv_wr
+    nop
+    j       aud_pv_chunk
+    nop
+aud_pv_last:
+    jal     aud_pv_wr
+    nop
+    addiu   dram, arec, -SEGBUF_SIZE    // the list's chunk back into SEGBUF
+    li      dmem, SEGBUF
+    jal     dma_read
+    li      dlen, SEGBUF_SIZE - 1
+    move    aptr, apvsv
+    j       aud_next
+    li      apvsv, 0
+aud_pv_ret:
+    // the voice just mixed (aptr is past it): frac += 128 * step, src += 2 * carry
+    lw      $t0, -16(aptr)
+    lw      $t2, -12(aptr)
+    lhu     $t1, -8(aptr)
+    sll     $t2, $t2, 7
+    addu    $t1, $t1, $t2
+    srl     $t2, $t1, 16
+    sll     $t2, $t2, 1
+    addu    $t0, $t0, $t2
+    sw      $t0, -16(aptr)
+    j       aud_pv_cnt
+    sh      $t1, -8(aptr)
+
+// SEGBUF (a chunk of the table) to the work table, next chunk after it.
+aud_pv_wr:
+    mfc0    $t0, SP_DMA_FULL
+    bnez    $t0, aud_pv_wr
+    li      $t0, SEGBUF
+    mtc0    $t0, SP_MEM_ADDR
+    mtc0    apvwr, SP_DRAM_ADDR
+    li      $t0, SEGBUF_SIZE - 1
+    mtc0    $t0, SP_WR_LEN
+    j       dma_wait                    // returns to the caller
+    addiu   apvwr, apvwr, SEGBUF_SIZE
 
 aud_ramp:
     llv     avD[0], -12(aptr)
@@ -324,6 +417,10 @@ aud_clear_loop:
     .undef agrp
     .undef aout
     .undef aprev
+    .undef apvrd
+    .undef apvwr
+    .undef apvn
+    .undef apvsv
     .balign 8
 OVL_AUDIO_END:
     .text

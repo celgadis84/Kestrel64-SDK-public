@@ -4,7 +4,9 @@
 // clobbers as AUDIO.
 // Decode record (src = 2): 16-sample frames of 9 bytes (control byte: scale << 4 |
 // predictor, then 16 4-bit residuals), order-2 predictors, decoded to RDRAM as s16.
-//   +4  u32  (frames - 1) << 24 | input (byte address of the first frame), frames <= 16
+//   +4  u32  (frames - 1) << 24 | input (byte address of the first frame), frames <= 256
+//            (decoded 16 at a time; the mirror copy is of the first frame, the state stored
+//            in the out slot is the one after the last frame)
 //   +8  u32  mirror << 31 | out slot << 24 | output (8-aligned): mirror = also write the first
 //            frame to the decoder's mirror address; out slot != 0: write the final state there
 //   +12 u32  in slot << 24 | decoder block (16-aligned)
@@ -119,8 +121,13 @@ ad_samebook:
     jal     dma_read
     li      dlen, 15
 ad_havestate:
-    srl     adfrm, adin, 24             // frames - 1
+ad_chunk:
+    srl     adfrm, adin, 24             // frames - 1 left in the record
+    sltiu   $t0, adfrm, 16
+    bnez    $t0, ad_chunk_n
     and     $t1, adin, admsk
+    li      adfrm, 15                   // 16 frames per pass (ADIN / ADOUT)
+ad_chunk_n:
     andi    $t2, $t1, 7
     subu    dram, $t1, $t2
     sll     $t3, adfrm, 3
@@ -194,7 +201,11 @@ ad_frame:
     li      dmem, ADOUT
     and     dram, adoutw, admsk
     srl     adfrm, adin, 24
+    sltiu   $t0, adfrm, 16
+    bnez    $t0, ad_wn
     sll     dlen, adfrm, 5
+    li      dlen, 15 << 5
+ad_wn:
     jal     ad_write
     addiu   dlen, dlen, 31
     bgez    adoutw, ad_nomirror
@@ -202,9 +213,21 @@ ad_frame:
     jal     ad_write
     lw      dram, ADH + 8($zero)
 ad_nomirror:
+    sqv     adS[0], ADST($zero)
+    srl     $t0, adin, 24
+    sltiu   $t0, $t0, 16
+    bnez    $t0, ad_done
+    lui     $t1, 0x1000
+    // more than 16 frames: the next 16 (the state stays in adS / ADST)
+    subu    adin, adin, $t1             // 16 frames fewer, 144 input bytes further
+    addiu   adin, adin, 144
+    addiu   adoutw, adoutw, 512         // 16 frames x 32 B further
+    sll     adoutw, adoutw, 1           // the mirror copy is of the record's first frame only
+    j       ad_chunk
+    srl     adoutw, adoutw, 1
+ad_done:
     srl     $t1, adoutw, 20
     andi    $t1, $t1, 0x7F0             // out slot * 16
-    sqv     adS[0], ADST($zero)
     beqz    $t1, ad_next
     li      adslot, -1
     and     dram, adblk, admsk

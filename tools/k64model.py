@@ -28,7 +28,7 @@ over TMEM are downscaled with a warning. See docs/MODELS.md.
 
 numpy + PIL only.
 """
-import json, struct, sys, heapq, math
+import contextlib, json, struct, sys, heapq, math
 from collections import Counter
 import numpy as np
 
@@ -41,7 +41,7 @@ NCOMP = {'SCALAR': 1, 'VEC2': 2, 'VEC3': 3, 'VEC4': 4, 'MAT4': 16}
 
 class Gltf:
     def __init__(self, path):
-        data = open(path, 'rb').read()
+        data = path if isinstance(path, bytes) else open(path, 'rb').read()     # or the .glb itself
         magic, ver, length = struct.unpack_from('<4sII', data, 0)
         if magic != b'glTF' or ver != 2:
             sys.exit('k64model: %s is not a glTF 2.0 binary' % path)
@@ -680,14 +680,22 @@ def quad_pairs(m):
     if not getattr(m, 'quads', False):
         return qp
     T, P = m.tris, m.pos
+    V = P.tolist()      # scalar maths: numpy on single 3-vectors is ~20x slower
+
+    def cross(a, b, c):
+        a, b, c = V[a], V[b], V[c]
+        ux, uy, uz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+        vx, vy, vz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+        return uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
     t = 0
     while t + 1 < len(T):
         p, q, r = (int(v) for v in T[t])
         p2, r2, s = (int(v) for v in T[t + 1])
         if p2 == p and r2 == r and s not in (p, q, r):
-            n = [np.cross(P[b] - P[a], P[c] - P[a]) for a, b, c in ((p, q, r), (p, r, s), (p, q, s), (q, r, s))]
-            ln = [float(np.linalg.norm(v)) for v in n]
-            if min(ln) > 0 and all(float(np.dot(n[0], n[k])) > 0.98 * ln[0] * ln[k] for k in (1, 2, 3)):
+            n = [cross(p, q, r), cross(p, r, s), cross(p, q, s), cross(q, r, s)]
+            ln = [math.sqrt(x * x + y * y + z * z) for x, y, z in n]
+            if min(ln) > 0 and all(n[0][0] * n[k][0] + n[0][1] * n[k][1] + n[0][2] * n[k][2] > 0.98 * ln[0] * ln[k]
+                                   for k in (1, 2, 3)):
                 qp[t] = t + 1
                 if quad_affine(m, p, q, r, s):
                     m.qaffine = getattr(m, 'qaffine', set()) | {t}
@@ -1648,7 +1656,7 @@ def bake(a):
                       *lo, *hi, len(lods), off_lods, off_clips)
     assert len(hdr) <= HDR_SIZE
     hdr += bytes(HDR_SIZE - len(hdr))
-    with open(a.dst, 'wb') as f:
+    with (contextlib.nullcontext(a.dst) if hasattr(a.dst, 'write') else open(a.dst, 'wb')) as f:
         f.write(hdr + body)
     nsw = sum(1 for h, _ in cmds if h >> 24 == OP_MTX)
     nvtx = sum(1 for h, _ in cmds if h >> 24 == OP_VTX)

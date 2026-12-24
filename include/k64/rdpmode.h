@@ -83,6 +83,21 @@ K64_INLINE void k64_rmode_forget(void) {
 #define K64_CC_HQ_LUM_SHADE K64_CC_1CYC(CC_TEX0,CC_ZERO,CC_SHADE,CC_D_ZERO, CA_ZERO,CA_ZERO,CA_ZERO,CA_ONE)
 #define K64_CC_HQ_LUM_PRIM  K64_CC_1CYC(CC_TEX0,CC_ZERO,CC_PRIM,CC_D_ZERO,  CA_ZERO,CA_ZERO,CA_ZERO,CA_ONE)
 
+// ---- bounded "screen" glow (flashes, sparks, halos, flares) --------------------------------------
+// The RDP blender has no clamp: P*A + M*1 (B_ONE) wraps past 255, and a flash over a bright pixel
+// turns blue / purple / green. Bounded: K64_OM_1C_SCREEN, P*A + M*(1-A), P = the effect colour and
+// A = the texel intensity (I4 / I8 / IA: alpha = intensity) x the effect alpha. Black = transparent,
+// white = full colour, never above 255. The RGB is NOT multiplied by the intensity as well (it
+// would come out dark). 1 cycle, same cost as the additive mode.
+//   SCREEN_PRIM: colour = PRIM, alpha = TEX0 alpha x PRIM alpha (particles, glows, flares)
+//   SCREEN_SHADE: colour = SHADE, alpha = TEX0 alpha x SHADE alpha (K64_MAT_ADD materials)
+//   SCREEN_ENV_PRIM: colour = ENV + (PRIM - ENV) x TEX0 intensity: bright core PRIM, coloured edge ENV
+#define K64_CC_SCREEN_PRIM  K64_CC_1CYC(CC_ZERO,CC_ZERO,CC_C_ZERO,CC_PRIM,  CA_TEX0,CA_ZERO,CA_PRIM,CA_ZERO)
+#define K64_CC_SCREEN_SHADE K64_CC_1CYC(CC_ZERO,CC_ZERO,CC_C_ZERO,CC_SHADE, CA_TEX0,CA_ZERO,CA_SHADE,CA_ZERO)
+#define K64_CC_SCREEN_ENV_PRIM K64_CC_1CYC(CC_PRIM,CC_ENV,CC_TEX0,CC_ENV,   CA_TEX0,CA_ZERO,CA_PRIM,CA_ZERO)
+#define K64_OM_1C_SCREEN (K64_OM_BASE | K64_OM_CYCLE_1 | K64_OM_FORCE_BLEND | K64_OM_IMAGE_READ | \
+                          K64_OM_BLEND(K64_BL_IN, K64_BL_A_IN, K64_BL_MEM, K64_BL_B_1MA, 0, 0, 0, 0))
+
 // RDP setup of a baked mode: other modes + combiner, and the triangle flags / mip levels the
 // geometry needs (no Z: these presets draw a textured surface; OR in K64_TRI_Z and
 // K64_OM_ZBUF for a Z-buffered object).

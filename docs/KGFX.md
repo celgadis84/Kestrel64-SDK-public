@@ -61,6 +61,7 @@ Opcode in bits 63..56. Addresses are physical RDRAM (`K64_PHYS`), 8-byte aligned
 | Op | Name | Encoding | Effect |
 |----|------|----------|--------|
 | 0x10 | PARTICLES | lo = addr of a `k64_particles_t` block | one RDP rectangle per particle (overlay, [PARTICLES.md](PARTICLES.md), `k64_kgfx_particles`) |
+| 0x10 | SCRTRI | piece SCRTRI only (instead of PARTICLES): hi bits 15..0 = n; lo = addr | set up n screen-space triangles from RDRAM ([SCRTRI](#screen-space-triangles-scrtri-2026-12-24)) |
 | 0x11 | MTX | hi bit 0 = `K64_KGFX_MTX_LIGHTS`; lo = addr | load 64-byte s15.16 matrix (MVP); with the flag, also the 160-byte light block right after it (`k64_kgfx_mtxlights_t`, `k64_kgfx_mtx_lights`) |
 | 0x12 | VTX | hi bits 23..16 = dest, 15..8 = count, bit 0 = COLIDX, bit 1 = interleaved; lo = addr | transform `count` vertices into cache slots `dest..`; with COLIDX each vertex rgba is replaced by the colour table entry its `a` byte points to (`k64_kgfx_vtx_colidx`); interleaved reads 32-byte vertex pairs (`k64_vtx_pair_t`, `k64_kgfx_vtx_ilv`, see Interleaved vertex pairs; not with COLIDX). Count 0 = COL: DMA 264 B of colours from the CALL colour base + lo into the colour table (`k64_kgfx_col`) |
 | 0x13 | TRI | hi bits 23..0 = vertex refs a, b, c (0x20 + slot * 5 = DMEM address / 8); lo bit 24 set -> second triangle in lo bits 23..0 | set up 1 or 2 triangles (`k64_kgfx_tri`, `k64_kgfx_tri2`) |
@@ -172,7 +173,10 @@ in the order near, far, guard −x, +x, −y, +y.
   1/4: same crossing point, no overflow). Clip coordinates must keep |W| + |C| < 32768.
 - A new vertex is always interpolated from the inside vertex towards the outside one, so an
   edge shared by two triangles is cut at the same point in both (no cracks). t = d_in /
-  (d_in − d_out) by a restoring division (both halved when the difference reaches 2^31);
+  (d_in − d_out) through the vector reciprocal (2026-12-15, was a 16-step restoring
+  division): both are halved when the difference reaches 2^31, then shifted so that
+  D = d_in − d_out falls in [2^15, 2^17), and t = N · (1/D) with one Newton step (±2 lsb of
+  0.16 against the exact quotient; −5.1% RSP in the engine's city_2p, −4.2% fps);
   clip x, y, z, w, color and s, t interpolated, then projected like `vtx_loop`.
 - New vertices go to a pool of 12 cache entries (32..43, over INBUF, dead after VTX); pool
   exhausted → the triangle is dropped (a plane creates at most 2 new vertices, so 6 planes
@@ -182,7 +186,8 @@ in the order near, far, guard −x, +x, −y, +y.
 
 Measured in 04_rsp stage C (16 seeds × 24 triangles crossing near/far/guard planes, each run
 alone against a float Sutherland–Hodgman on the CPU with the same plane order; 217 cut, 91
-rejected → 496 output triangles): new vertices clip ≤ 14 lsb, screen ≤ 1 s13.2 unit, z ≤ 4,
+rejected → 496 output triangles; 497 with the reciprocal t): new vertices clip ≤ 14 lsb,
+screen ≤ 1 s13.2 unit, z ≤ 4 (≤ 7 with the reciprocal t),
 color ≤ 2, s/t ≤ 2; triangle headers and counts exact; X error at the end of an edge ≤ 2050
 (1/32 px; guard-band edges are long); shade ≤ 36 / 50; z base ≤ 4269 (1/16 step), z error at
 the far side of the polygon ≤ 74 steps — near the near plane z runs at ~2000 steps per pixel
@@ -353,6 +358,29 @@ cull product (3 cycles; two triangles of a `TRI` could share one product in two 
 Merging the exits of `tri` (reject, clip, cull, OUTBUF full) into one branch was tried: the
 scalar chain is the same length, and culled triangles (half of T-Rex) exit later; T-Rex
 552.6k -> 575.6k with all four merged, no gain with only the rare three merged. Dropped.
+
+**Two triangles of a `TRI` in parallel lanes: designed, not built** (2026-12-15). The idea is
+to fill the latency of one triangle's chains with the other's, interleaving A and B in a
+single pass.
+
+The budget rules it out:
+
+- **Lanes.** Only the edge part has free lanes. It uses lanes 0/2/4 (H/M/L) plus lane 7
+  (1/NZ), so B could take 1/3/5/6 in `tri_s3` and `tri_nz`. That is 9% of city_2p's RSP time
+  and 15% of plat3d's. The attribute part (`tri_w2`, `tri`, `tri_nok`: r g b a s t w z) uses
+  all 8 lanes per vertex. Running two triangles there needs a second set of `va*` / `vti` /
+  `vtf` / `vsl*` / `ved*` registers, about 14 more vector registers, which do not exist.
+- **Cycles.** Interleaving only the edges would hide perhaps 40% of their latency: ~3.5% of
+  city_2p, at best.
+- **IMEM.** A second path costs at least 120 resident words: B's sort and swaps, the edge and NZ
+  chain on B's lanes, and B's edge stores. IMEM is 4096/4096 (`tri` alone is 393 words, `core`
+  132, `runtime` 128, `cull` 53). The only code cold enough to move into an overlay is already
+  in the cold overlay. What is left runs per object or per triangle, and moving it would add
+  a DMA to the hot path.
+- **Bit-exactness.** Not a blocker: the per-lane operations stay the same.
+
+Not started because of the IMEM budget. The cull product shared by both triangles (above) is
+the only piece of it that fits.
 
 **QUAD tried and dropped** (2026-10-02). A `QUAD` command (a, b, c, d → (a, b, c), (a, c, d))
 whose second triangle reused the attribute DX/DY of the first (both scaled with the smallest W
@@ -534,8 +562,28 @@ back out every time. Most of those bytes do not change between two passes:
 DMA per lit VTX goes from 2 x 672 + 320 (light sets) = 1664 B to 2 x 240 + 320 = 800 B once the tail is in
 (240 = `KGFX_PL_HEAD` in lazytex_subrej; IMEM +60 B, still 4096/4096). The demos are identical
 (04_rsp fb md5 72814dea..., all PASS including point lights; 44_lights fb md5 c2c3e8ee...).
-In-game RSP (`prof_rsp.py --timing`, 5 s, standing): TR1 LEVEL2 562.3k → 555.9k cycles per task
-(−1.1%), `dma_wait` 6.7% → 5.1%; TR2 WALL 368.2k → 361.6k (−1.8%), `dma_wait` 8.7% → 6.4%.
+
+#### Partial VTX reload after the clip overlay (2026-12-15)
+
+The clip overlay (744 B in the engine's kgfx, 1032 B in the default one) goes in over the head
+of the slot; VTX's tail past `OVL_CLIP_END` stays. `tri_clip_ovl` reads `OVL_RESIDENT` before
+`ovl_load` (into `$t3`, then enters `ovl_load` with `$ra = tri_clip`). When the word was 0
+(plain VTX, no point-light tail), `tri_clip` points the VTX entry of `cmd_table` (and RAWRUN's)
+at `clip_vtx_head`, which sits in the clip overlay: it DMAs VTX's `OVL_TABLE` entry with the clip
+overlay's length code (`CLIP_VTX_DLEN`), clears `OVL_RESIDENT` and restores the entries. Every
+other overlay load rewrites those entries in `ovl_load`, so a stale `clip_vtx_head` can never be
+dispatched. Resident IMEM −4 B; the clip overlay +64 B. Bit-identical (04_rsp setup hash
+`b841ddaf`, clip hash `a0a0ebfe`).
+
+Measured (120 fields): city_2p 68.53M → 68.42M (−0.15%), fps 28.84M → 28.82M, plat3d unchanged.
+The gain is small because the overlay loads are only a small part of `dma_wait`. In city_2p
+`dma_wait` is ~560 waits per field, 72 cycles each on average. About 136 of those are overlay loads.
+The remaining ~420 are command refetches: every `CALL` / `RET` drops `CMDBUF` and refills it
+synchronously with 256 B (10 + 32 cycles in the model, plus any DMA still queued). The next step
+there is a second command buffer, so that `RET` resumes the caller's buffered commands without a
+refetch. It needs DMEM for a second chunk and resident IMEM, and IMEM is full (see ROADMAP).
+In-game RSP (`prof_rsp.py --timing`, 5 s, standing): game scene A 562.3k → 555.9k cycles per task
+(−1.1%), `dma_wait` 6.7% → 5.1%; scene B 368.2k → 361.6k (−1.8%), `dma_wait` 8.7% → 6.4%.
 
 Test (04_rsp, 8 seeds, 1..4 point lights + 0..1 directional, random positions ±6000,
 radius 200..4000, rotation + translation, 1024 channels): bit exact against a CPU model of the
@@ -828,6 +876,7 @@ when it is assembled (k64rsp prints IMEM and every overlay's size).
 | XBUS | | the RDP reads the commands from the OUTBUF halves in DMEM, no RDRAM ring (docs/XBUS.md) |
 | NOCOLIDX | not VTX12, XBUS | no COL / colour-indexed / interleaved VTX (count 0 and the flag bits are ignored): ~112 B of resident IMEM |
 | RAWRUN | NOCOLIDX | opcode 0x17 = a run of raw RDP commands in the next list slots, with an optional back-face skip; no TEXGEN |
+| CMD2 | | two 128-byte command buffers, one per call depth parity: `RET` resumes the caller's buffered commands with no DMA (+32 B IMEM) |
 
 Presets: `std` = CULL GBICC (the standard libk64), `libultra` = GBIRES GBIVTX GBICC. A game
 names presets and / or pieces (e.g. `GBIVTX AUTOSYNC GBICC`, `GBIRES GBIVTX TRI4 VTX12`):
@@ -1128,6 +1177,144 @@ build it. It counts overlay traffic only: a candidate without a piece the game's
 (its vertex format, TRI4) is listed but does not run it. A piece that moves overlay work
 resident = one rule in the script's `overlay_of` (was `tools/kgfx_layout.py`, folded into
 the generator 2026-11-05).
+
+### CMD2 and per-game composition (2026-12-15, RSPL round 3)
+
+**CMD2.** Without it every `CALL` and every `RET` drops `CMDBUF` and waits for a synchronous
+256-byte refill (~72 cycles of `dma_wait` each). In the RSP-bound presets almost all refills
+are these: per field, city_2p 372 refills of which 361 from `CALL` / `RET`, tps_2p 259 / 224,
+fps 137 / 130, plat3d 57.5 / 43. CMD2 splits `CMDBUF` into two 128-byte halves, one per call
+depth parity, so a callee never overwrites its caller's commands:
+
+- `cmdend` is always the end of the current depth's half; a refill fetches 128 bytes into
+  `cmdend - 128`. `CALL` flips `cmdend` to the other half (`xori CMD_FLIP`), `RET` flips it back.
+- The `RETSTK` entry keeps the bytes still buffered in its top byte (`sb`, big endian; DMA ignores
+  bits 31..24). `RET` resumes from `cmdend - b` with `cmdptr = ret + b`, no DMA; b = 0 refetches.
+- The callee's half is the one the caller's caller resumes into, so `CALL` clears that entry's
+  b (`sb $zero`).
+- The overlays that restore the fetch state (`part`, `sprites`) rebuild `cmdend` from `cmdcur`
+  (`((cmdcur - 1) | 127) + 1`).
+
+Cost: +32 B of resident IMEM, plain refills are twice as many (128 B each). RDP output
+bit-identical (frame-90 RDP dump of each preset; shmup's dump differs only in four HUD digit
+glyphs, which also differ between two builds without CMD2). 04_rsp built with GBICC + CMD2:
+every test PASS, including sprites, morph and jump; setup / clip hashes `b841ddaf` / `a0a0ebfe` as with std.
+
+Engine presets, RSP cycles over 120 fields (`prof_rsp.py --timing`), std (CULL GBICC) -> NOCOLIDX + CMD2
+(nearly all of the difference is CMD2; NOCOLIDX alone on city_2p: no change, 68.37M):
+
+| Preset | std | NOCOLIDX + CMD2 | Δ | dma_wait | period |
+|---|---|---|---|---|---|
+| plat3d | 29.84M | 29.85M | +0.04% | 0.78M -> 0.69M | 16.68 ms = |
+| fps | 28.82M | 28.28M | −1.9% | 1.51M -> 1.06M | 16.68 ms = |
+| city_2p | 68.42M | 66.92M | −2.2% | 4.84M -> 3.61M | 33.37 ms = |
+| tps_2p | 87.27M | 86.58M | −0.8% | 3.37M -> 2.76M | 33.37 ms = |
+| shmup | 4.735M | 4.669M | −1.4% | 0.31M -> 0.25M | 16.68 ms = |
+| fight3d | 72.52M | 72.62M | +0.15% | 1.02M -> 1.03M | 34.76 ms = |
+
+**Per-game composition.** A feature that runs per vertex or per triangle cannot sit in an overlay
+that loads on the hot path, so each game gets its own resident microcode. It takes only the
+pieces it uses (`k64_library(... KGFX <pieces>)`, one libk64 + kgfx per selection), and every
+variant is assembled and checked by the same `PIECES` manifest. Composition is a sum: each
+piece's IMEM cost is fixed (`kgfx_pieces.py --budget`), and its cycle cost is measured once
+per preset (tables here). Pieces that are rare or used once per object stay in overlays, loaded
+once per batch. The real cost of an overlay load is ~300 cycles; city_2p does ~136 a field,
+~1.7% of its RSP time. Avoid alternating two overlays inside one batch (VTX and clip on one
+slot). The engine picks the selection at build time (kestrel64-engine docs/PRESETS.md, "kgfx
+per preset"): a scene's `"kgfx"` list, else `K64E_KGFX` (default `NOCOLIDX CMD2`). plat3d,
+tps and fight3d add NOFOG (round 4, below). The SDK's standard libk64 stays `std`.
+
+**Measured and not built** (step 0 of round 3):
+
+- **Tri snakes / strips** (~1-1.5 B per triangle instead of 4): the refills they would save are
+  plain refills, ~11 of 372 a field in city_2p; the rest come from `CALL` / `RET` on short
+  sublists, which CMD2 now covers. The TRI dispatch they would shorten (`cmd_tri_next` +
+  `cmd_tri_2` + `cmd_tri`) is ~3.1% of city_2p, so at best ~1-1.5% RSP. Not built; still worth it for
+  ROM / RDRAM size of baked meshes (see ROADMAP "baked geometry format").
+- **Occlusion plane** (one occluder per view, the RSP marks vertices behind it and drops
+  triangles / `CULL` ranges whose vertices are all marked). Host estimate on the RDP frame
+  dump, best single occluder per view (largest screen rectangle inside a coplanar group,
+  vertices inside it and behind its plane): city_2p hides 59 of 1854 triangles (3.2%), 1.2%
+  of the RDP time (0.25 of 20.3 ms); tps_2p 10 of 2354 (0.4%), 0.2%. A per-vertex test in
+  `vtx_iter` costs about 10-15 cycles per vertex pair on every vertex, which is more than it saves.
+  Design kept for scenes with large occluders:
+  - the CPU sends the occluder rectangle + plane in screen space;
+  - VTX sets a free CLIPFLAGS bit (bit 3);
+  - `tri` and `CULL` reject on it with the existing common-bit test.
+- **Two triangles in parallel**: still ~120 resident words for ≤3.5% of city_2p. The engine
+  variant has 296 B free (NOCOLIDX + CMD2: 3800 of 4096 B), but it needs ~480 B. The engine
+variant has no CULL or GBICC, which the engine never emits: −208 B and −120 B against std.
+
+### Per-variant scheduling (2026-12-15, RSPL round 4)
+
+A `k64_library` variant no longer assembles the top file as it is. `tools/kgfx_sched.py` first
+writes a flat source: every `.include` is inlined and the `.ifdef` / `.ifndef` on piece names
+are resolved for that selection. Other conditionals stay. The hot loops are then rescheduled by
+`rsp_sched.mjs`, so a hook inside a loop no longer pins std's order.
+
+- The scheduler runs a fixed number of steps per seed (`--iters`, `--seed`, `--keep-equal`), so
+  the output is deterministic. It keeps the cheapest of 4 seeds and keeps the original order
+  unless the new one is strictly cheaper in the model.
+- Regions: `vtx` and `light`. The tri regions (`thead`, `nz`, `nok`, `s3`) gain nothing in any
+  variant measured.
+- Results are cached under `<variant dir>/.kgfx_sched/<hash>`, keyed on the flat text, the
+  regions, the step count and the scheduler.
+- CMake: `K64_KGFX_SCHED` (ON) and `K64_KGFX_SCHED_ITERS` (60000). It costs ~23 s per new
+  combination; a cache hit is free. It needs node and `../rspl`; without them it warns and
+  assembles unscheduled.
+- The standard libk64 (`K64_KGFX`) does not go through it.
+
+Checked: the flat unscheduled source assembles byte-identical to the top file (std, NOCOLIDX
+CMD2, +NOFOG, +REJ, +NOFOG +REJ). Model cycles of `vtx_iter` per vertex pair:
+
+| Selection | before | scheduled |
+|---|---|---|
+| std, NOCOLIDX CMD2, +REJ | 57 | 57 (same binary) |
+| +NOFOG, +NOFOG +REJ | 56 | 53 |
+
+RSP cycles over 120 fields (`prof_rsp.py --timing`). NOFOG changes the CPU side
+(`K64_KGFX_NOFOG`), so the field mix differs from the default variant. The table therefore gives
+the same-workload A/B (NOFOG as it was → scheduled) and cycles per visible triangle (`tri_vis`)
+against the default:
+
+| Preset | std | default | NOFOG | NOFOG sched. | sched. vs NOFOG | per tri vs default | RDP frame 90 |
+|---|---|---|---|---|---|---|---|
+| plat3d | 29.84M | 29.85M | 31.87M | 31.48M | −1.2% | −2.5% | identical |
+| fps | 28.82M | 28.28M | 27.79M | 27.41M | −1.4% | −1.2% | changes (fog) |
+| city_2p | 67.65M | 66.16M | — | 65.05M | — | −1.7% | changes (fog) |
+| tps_2p | 87.15M | 86.45M | 89.91M | 88.92M | −1.1% | −1.8% | identical |
+| shmup | 4.735M | 4.669M | — | 4.669M | — | 0 (no 3D) | — |
+| fight3d | 71.97M | 72.08M | 71.99M | 71.33M | −0.9% | −1.3% | identical |
+
+The round-3 "NOFOG is slower" (plat3d +6.8%, tps_2p +4%) was the field mix: plat3d ran 209
+tasks instead of 201. Per triangle, NOFOG was already slightly cheaper. Engine: plat3d, tps and
+fight3d take NOFOG. fps and city_2p draw fog, so they keep the default; `k64e_add_game` refuses
+NOFOG on a scene with fog.
+
+- **REJ:** its hot loops come out identical, so there is nothing new to measure (round 3 stands).
+- **Two triangles in parallel:** scheduling frees no IMEM. The largest free space is 304 B
+  (+REJ) against ~480 B needed, so it fits in no variant and was not built.
+- **Audio:** `aud_gather` (region `agrp` now covers the pipelined loop up to `bgtz`). Model
+  19 → 17 cycles per group. Demo 11: `aud_gather` 2.579M → 2.325M (−9.8%), RSP total −5.6%,
+  mixer check bad 0. This is in the source, so every variant gets it.
+
+## Screen-space triangles: SCRTRI (2026-12-24)
+
+For triangles the game already projected and clipped (HUD, panels, 2D menus, effects): no matrix,
+no vertex transform, no clipper. `k64_kgfx_scrtri(l, v, n)` = opcode 0x10, w0 bits 15..0 = `n`,
+w1 = RDRAM address (8-aligned, written back) of `n` x 3 vertices in the vertex cache layout
+(`k64_kgfx_vcache_t`, 40 bytes; 120 per triangle). Per vertex the setup reads W, sx, sy (s13.2),
+sz, 1/W, rgba, s, t; clip flags must be 0 and the caller keeps x / y inside the guard band.
+W = 1/W = 1 gives affine texturing. The RSP DMAs 4 triangles at a time into INBUF and runs the
+normal TRI setup on each (culling, GEOMMODE, TRIOFS, subpixel rules as TRI); the vertex cache is
+not touched. Modes and texture loads are the usual list state: prebuilt blocks in RDRAM sent with
+`k64_kgfx_rdp8`, so no RDP command is built per frame on the CPU.
+
+Piece `SCRTRI` (PIECES, `k64_library(NAME KGFX ... SCRTRI)`): an overlay that takes PARTICLES'
+opcode and overlay entry, so a library has one of the two. Cost in a racing variant (QUADDIAG
+QUADTRAP SLIVREJ): resident IMEM byte-identical with and without it (4048 bytes, 48 free),
+overlay 144 bytes (PARTICLES: 1088). Variants without the piece assemble to the same binaries as
+before, so their RSP cycles and output are unchanged.
 
 ## Flat shading (2026-10-30)
 

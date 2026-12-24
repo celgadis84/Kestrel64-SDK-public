@@ -23,6 +23,11 @@
 """
 import argparse, os, struct, sys
 
+
+def _pixels(im):
+    """Flat pixel sequence (Pillow >= 12.1 deprecates Image.getdata, removed in Pillow 14)."""
+    return im.get_flattened_data() if hasattr(im, 'get_flattened_data') else im.getdata()
+
 FMT = {'rgba': 0, 'yuv': 1, 'ci': 2, 'ia': 3, 'i': 4}
 SIZ = {4: 0, 8: 1, 16: 2, 32: 3}
 
@@ -56,9 +61,9 @@ def pack_rows(rows, bits, width, align=8):
     return bytes(out), line
 
 
-def bake_tex(src, dst, fmt, mips=False):
+def bake_tex(src, dst, fmt, mips=False, raster=False):
     from PIL import Image
-    blob = tex_blob(Image.open(src), fmt, src, mips)
+    blob = tex_blob(Image.open(src), fmt, None if raster else src, mips)   # raster: drawn by rows, the TMEM-fit warning does not apply
     os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
     with open(dst, 'wb') as fo:
         fo.write(blob)
@@ -227,7 +232,7 @@ def tex_blob(im, fmt, src='texture', mips=False, _ci=None, _level=False):
             q = Image.new('P', (w, h))
             q.putpalette([v for c in cols for v in c])
             idx = {c: i for i, c in enumerate(cols)}
-            q.putdata([idx[c] for c in rgb.getdata()])
+            q.putdata([idx[c] for c in _pixels(rgb)])
         else:
             q = rgb.quantize(colors=ncol - (1 if has_alpha else 0), method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
         if not _level:
@@ -261,7 +266,7 @@ def tex_blob(im, fmt, src='texture', mips=False, _ci=None, _level=False):
     else:
         sys.exit('k64bake: unknown format ' + fmt)
 
-    if (f == 'ci' and has_alpha) or (f == 'rgba' and any(p[3] < 128 for p in im.getdata())):
+    if (f == 'ci' and has_alpha) or (f == 'rgba' and any(p[3] < 128 for p in _pixels(im))):
         flags |= 4     # K64_TEX_ALPHA: some texels are transparent (cutout)
     data, line = pack_rows(rows, bits, w, align)
     tmem_bytes = line * h      # RGBA32, YUV16: line / 2 in each TMEM half
@@ -294,6 +299,7 @@ def main():
     sp = ap.add_subparsers(dest='cmd', required=True)
     t = sp.add_parser('tex'); t.add_argument('src'); t.add_argument('dst'); t.add_argument('--format', default='rgba16')
     t.add_argument('--mips', action='store_true', help='append a box-filtered mip chain (levels fit TMEM)')
+    t.add_argument('--raster', action='store_true', help='image drawn row by row (k64_raster*, parallax / sky layers): no "needs N bytes of TMEM" warning')
     t.add_argument('--strips', type=int, default=0, metavar='W',
                    help='ci8 only: cut into vertical strips of W texels (multiple of 16, <= 1024) -> .k64st for k64_raster_wide_t; needed for layers wider than 1024')
     import k64hq
@@ -403,7 +409,7 @@ def main():
             sys.exit('k64bake: --strips needs --format ci8')
         bake_strips(a.src, a.dst, a.strips)
     elif a.cmd == 'tex':
-        bake_tex(a.src, a.dst, a.format, a.mips)
+        bake_tex(a.src, a.dst, a.format, a.mips, a.raster)
     elif a.cmd == 'bsp':
         import k64bsp
         k64bsp.bake(a)

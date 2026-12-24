@@ -385,7 +385,13 @@ rot_end:
 spr_end:
     lw      cmdptr, LIGHTTMP + 0($zero)
     lw      cmdcur, LIGHTTMP + 4($zero)
+.ifdef CMD2
+    addiu   cmdend, cmdcur, -1          // the end of the half holding the command (cmdcur past it)
+    ori     cmdend, cmdend, CMD_HALF - 1
+    addiu   cmdend, cmdend, 1
+.else
     li      cmdend, CMDBUF + CMDBUF_SIZE
+.endif
     j       cmd_next
     nop
     .undef vspr

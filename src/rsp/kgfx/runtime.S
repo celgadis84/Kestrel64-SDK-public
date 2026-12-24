@@ -56,7 +56,7 @@ tri_rejclip:                            // fl1-fl3, clipor (masked) from tri
     and     fl1, fl1, clipor
     xor     clipor, clipor, fl1
     beqz    clipor, tri_vis             // only past the screen edges: the scissor's job
-    nop
+    li      $t0, OVL_CLIP               // (tri_vis loads py1 = $t0 first)
     .undef fl1
     .undef fl2
     .undef fl3
@@ -67,10 +67,11 @@ tri_clip_ovl:                           // keeps $t4 (planes), w0, p1-p3, tret
     j       tri_done                    // REJ: reject-only, a triangle that needs clipping
     nop                                 // is dropped (no clip overlay load)
 .else
-    jal     ovl_load
-    li      $t0, OVL_CLIP
-    j       tri_clip
-    nop
+    // $t3 = the residency word before the load: 0 when the clip overlay goes in over plain
+    // VTX code (no point light tail), so tri_clip arms the partial VTX reload (clip.S).
+    lw      $t3, OVL_RESIDENT($zero)
+    j       ovl_load
+    li      $ra, tri_clip
 .endif
 
 // VTX's first pass with point lights (LIGHTMODE, see cmd_geommode): the point light overlay

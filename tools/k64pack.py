@@ -17,7 +17,7 @@ output stays 32 bytes behind the stream bytes not yet read: the decoder's fast p
 write up to 24 bytes past a sequence, and it never dirties a D$ line that a DMA still in
 flight will fill.
 """
-import struct, sys
+import ctypes, hashlib, os, shutil, struct, subprocess, sys
 
 MIN_MATCH = 4
 MAX_OFFSET = 65535
@@ -170,25 +170,70 @@ def decode(stream, raw_size):
                 if b != 255:
                     break
         ml += MIN_MATCH
-        for _ in range(ml):
-            out.append(out[-off])
+        if off >= ml:
+            s = len(out) - off
+            out += out[s:s + ml]
+        else:
+            out += (out[-off:] * (ml // off + 1))[:ml]
     assert len(out) == raw_size
     return bytes(out)
+
+
+_kernel = None                  # k64pack_parse.c, False when there is no host C compiler
+
+
+def _load_kernel():
+    """Build (once, cached by source hash) and load k64pack_parse.c: same output as the Python parse, ~100x faster."""
+    global _kernel
+    if _kernel is not None:
+        return _kernel
+    _kernel = False
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'k64pack_parse.c')
+    cc = os.environ.get('CC') or shutil.which('clang') or shutil.which('gcc') or 'C:/msys64/clang64/bin/clang.exe'
+    with open(src, 'rb') as f:
+        tag = hashlib.sha1(f.read()).hexdigest()[:12]
+    cache = os.path.join(os.path.expanduser('~'), '.cache', 'k64sdk')
+    lib = os.path.join(cache, 'k64pack-%s.%s' % (tag, 'dll' if os.name == 'nt' else 'so'))
+    try:
+        if not os.path.exists(lib):
+            os.makedirs(cache, exist_ok=True)
+            tmp = lib + '.%d' % os.getpid()
+            subprocess.check_call([cc, '-O2', '-shared', '-o', tmp, src] + ([] if os.name == 'nt' else ['-fPIC']))
+            os.replace(tmp, lib)
+        k = ctypes.CDLL(lib).k64pack_lz4
+    except (OSError, subprocess.CalledProcessError) as e:
+        sys.stderr.write('k64pack: no C kernel (%s), using the slow Python parse\n' % e)
+        return _kernel
+    k.restype = ctypes.c_int
+    k.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)]
+    _kernel = k
+    return _kernel
+
+
+def _stream(data):
+    """(LZ4 block, largest in-place margin mark)."""
+    n = len(data)
+    if n >= MF_LIMIT + 1 and _load_kernel():
+        out = ctypes.create_string_buffer(n + n // 255 + 16)
+        need = ctypes.c_int()
+        size = _kernel(data, n, out, ctypes.byref(need))
+        if size < 0:
+            raise MemoryError('k64pack')
+        return ctypes.string_at(out, size), need.value
+    seqs = [(0, n, 0, 0)] if n < MF_LIMIT + 1 else _parse(data)
+    stream, marks = _encode(data, seqs)
+    return stream, max([0] + [max(a, b) for a, b in marks])
 
 
 def pack(data):
     data = bytes(data)
     n = len(data)
-    if n < MF_LIMIT + 1:
-        seqs = [(0, n, 0, 0)]
-    else:
-        seqs = _parse(data)
-    stream, marks = _encode(data, seqs)
+    stream, mark = _stream(data)
     assert decode(stream, n) == data
     packed = len(stream)
     padded = (packed + 7) & ~7
     # stream at D = buf - padded (8-aligned); need D + in >= out + 32 at every mark
-    need = max([0] + [max(a, b) for a, b in marks]) + 32
+    need = mark + 32
     buf = (max(n, need + padded) + 15) & ~15
     hdr = b'K64Z' + struct.pack('>III', n, packed, buf)
     return hdr + stream + bytes(padded - packed)

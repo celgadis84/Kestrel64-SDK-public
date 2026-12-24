@@ -36,6 +36,11 @@ typedef struct {
   u16 invw_f, flags; u32 pad;       // 1/w fraction, K64_KGFX_CLIP_*
   u8 r, g, b, a; s16 s, t;
 } k64_kgfx_vcache_t;
+// Piece SCRTRI: n triangles already in screen space, 3 vertices each in the cache layout
+// (8-aligned, written back; flags 0, clipped to the guard band by the caller). Of each vertex
+// the setup reads W, sx, sy, sz, 1/W, rgba, s, t. Vertex cache untouched. Modes as for TRI
+// (k64_kgfx_geommode, RDP state).
+#define k64_kgfx_scrtri(l, v, n) k64_kgfx_cmd((l), (u32)K64_KGFX_OP_SCRTRI << 24 | (n), K64_PHYS(v))
 // Clip flags: outside a frustum plane (x, y, z against +-w) or the guard band (x, y against
 // +-4w). A vertex behind the eye (w <= 0) is always outside the near or the far plane.
 enum {
@@ -53,6 +58,7 @@ typedef struct { u64 *base, *cur, *end; } k64_kgfx_list_t;
 
 enum {
   K64_KGFX_OP_PARTICLES = 0x10,
+  K64_KGFX_OP_SCRTRI = 0x10,   // libraries with the SCRTRI piece only (no PARTICLES there)
   K64_KGFX_OP_MTX = 0x11, K64_KGFX_OP_VTX = 0x12, K64_KGFX_OP_TRI = 0x13,
   K64_KGFX_OP_VIEWPORT = 0x14, K64_KGFX_OP_GEOMMODE = 0x15, K64_KGFX_OP_LIGHT = 0x16,
   K64_KGFX_OP_TEXGEN = 0x17, K64_KGFX_OP_CULL = 0x18,

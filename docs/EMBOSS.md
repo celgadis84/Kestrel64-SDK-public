@@ -129,7 +129,7 @@ compare in decal mode, no z write) that adds an environment image (`k64/rdpmode.
 - `k64_shine_env`: procedural 32 x 32 RGBA16 env, studio (two soft boxes + a bright strip:
   metal) or sky / horizon / ground (wet).
 
-**The add wraps.** With FORCE_BLEND the blender result is truncated to 8 bits, not clamped
+**The add wraps** (the effect glows use the bounded screen mode instead, `docs/RDP-MODES.md`). With FORCE_BLEND the blender result is truncated to 8 bits, not clamped
 (softrdp-ref `blender.c`; kestrel64 shows the same): base + shine above 255 turns into colour
 blotches. Budget it: metals get a dark diffuse (physically right too) and PRIM caps the layer
 (demo 50: grey 0x585C60 base, PRIM 0xA8A498 metal / 0x8890A0 wet: clean).

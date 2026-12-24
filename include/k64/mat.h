@@ -28,7 +28,7 @@ enum {
   K64_MAT_ZREAD  = 64,    // depth test, no write (decals over the ground)
   K64_MAT_POINT  = 128,   // point sampling instead of bilinear
   // Translucent (1-cycle, depth test without write, no fog; draw after the opaque world):
-  K64_MAT_ADD    = 256,   // additive: framebuffer += colour * alpha (light pools, glows, flares)
+  K64_MAT_ADD    = 256,   // bounded "screen": fb = colour * a + fb * (1 - a), a = texel intensity (I / IA) x shade alpha (light pools, glows, flares)
   K64_MAT_XLU    = 512,   // alpha blend: colour * alpha + framebuffer * (1 - alpha) (glass, smoke)
   // Set by k64_mat_init_emboss (not a k64_mat_init flag):
   K64_MAT_EMBOSS = 1024,  // emboss bump: `tex` is a height map, draw with k64_mat_emboss_draw

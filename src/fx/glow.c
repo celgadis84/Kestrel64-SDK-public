@@ -2,6 +2,7 @@
 #include <k64/fx/glow.h>
 #include <k64/mem.h>
 #include <k64/rdp.h>
+#include <k64/rdpmode.h>
 
 static u8 to8(float v) { return v <= 0.f ? 0 : v >= 1.f ? 255 : (u8)(v * 255.f + 0.5f); }
 static float sat(float v) { return v < 0.f ? 0.f : v > 1.f ? 1.f : v; }
@@ -60,17 +61,18 @@ void k64_glow_init(k64_glow_t *g, float unit) {
 }
 
 void k64_glow_set_alpha(k64_glow_t *g, bool alpha) {
-  // particle modes: additive (FORCE_BLEND: no divide), colour = texel x PRIM, alpha = texel x PRIM
-  // alpha; or plain alpha blend (IN x A + MEM x (1 - A)), which cannot overflow over bright pixels
+  // particle modes: bounded "screen" (PRIM x A + MEM x (1 - A), A = texel x PRIM alpha: black is
+  // transparent, never wraps over bright pixels, see K64_OM_1C_SCREEN); or plain alpha blend
+  // (colour = texel x PRIM, alpha = texel x PRIM alpha)
   for (u32 d = 0; d < 2; d++) {
     u64 *c = g->rdp[d];
     u32 n = 0;
     n += k64_tex_load_cmds(c + n, 0, 0, &g->atlas, K64_TEX_CLAMP, K64_TEX_CLAMP);   // starts with SYNC_PIPE
     u64 om = K64_OM_BASE | K64_OM_CYCLE_1 | K64_OM_FORCE_BLEND | K64_OM_IMAGE_READ | K64_OM_SAMPLE_BILINEAR |
-             K64_OM_BLEND(K64_BL_IN, K64_BL_A_IN, K64_BL_MEM, alpha ? K64_BL_B_1MA : K64_BL_B_ONE, 0, 0, 0, 0);
+             K64_OM_BLEND(K64_BL_IN, K64_BL_A_IN, K64_BL_MEM, K64_BL_B_1MA, 0, 0, 0, 0);
     if (d) om |= K64_OM_Z_COMPARE | K64_OM_Z_SOURCE_PRIM;
     c[n++] = k64_rdpc_other_modes(om);
-    c[n++] = k64_rdpc_combine(K64_CC_TEX_PRIM);
+    c[n++] = k64_rdpc_combine(alpha ? K64_CC_TEX_PRIM : K64_CC_SCREEN_PRIM);
     g->nrdp[d] = n;
   }
   k64_dcache_writeback(g->rdp, sizeof g->rdp);

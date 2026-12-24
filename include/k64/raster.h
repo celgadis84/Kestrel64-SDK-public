@@ -133,6 +133,13 @@ u32 k64_raster_columns(k64_raster_t *r, const k64_raster_src_t *s, int sx, int s
 // with the same span merge into one rectangle.
 u32 k64_raster_window(k64_raster_t *r, const k64_raster_span_t *sp, int y0, int y1, u32 rgba,
                       bool outside);
+// Blender of the translucent records (kind 2 texture and kind 4 rect): false = alpha blend
+// (pixel * a + memory * (1 - a), the default), true = additive (pixel * a + memory, clamped:
+// glows and light pools). Flushes the pending records first. See k64/light2d.h.
+void k64_raster_additive(k64_raster_t *r, bool on);
+// Rectangle [x0, x1) x [y0, y1) (clipped to the view) in rgba (RGBA8888): alpha 255 = solid
+// fill, else blended over (or added, see k64_raster_additive): a darkness layer, a flash.
+u32 k64_raster_rect(k64_raster_t *r, int x0, int y0, int x1, int y1, u32 rgba);
 // Vertical gradient over lines [y0, y1) across the view: n >= 1 colours (RGBA8888, alpha
 // ignored) spread evenly from top to bottom, 2 x 2 ordered dither to RGBA5551.
 u32 k64_raster_gradient(k64_raster_t *r, int y0, int y1, const u32 *rgba, u32 n);

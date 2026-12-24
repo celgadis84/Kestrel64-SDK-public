@@ -4,6 +4,7 @@
 // like Python's round). Build: cc -O2 -shared -fPIC -ffp-contract=off.
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #define MAX_SCALE 12
 
@@ -80,6 +81,104 @@ void k64adpcm_encode(const int32_t *x, int nframes, const int32_t *book, int npr
     for (int i = 0; i < 16; i++) nib[f * 16 + i] = best_nib[i];
     for (int i = 0; i < 8; i++) st[i] = best_dec[8 + i];
   }
+}
+
+// ---- predictor design (k64adpcm.design_book / design_book_np, same numbers bit for bit) ----
+// The sums of a frame are integers below 2^53, so the doubles are exact in any order; only the
+// open-loop error depends on the order of the additions: sequential (np_order 0, the Python
+// loop) or numpy's pairwise sum of 16 (np_order 1, what long inputs used).
+typedef struct { double s[5], e; } frame_t;       // r11 r12 r22 c1 c2, energy
+
+static void lpc2_sums(const double *s, double *a1, double *a2) {
+    double r11 = s[0], r12 = s[1], r22 = s[2], c1 = s[3], c2 = s[4];
+    double det = r11 * r22 - r12 * r12, x1, x2;
+    if (det <= 1e-9 * (r11 * r22 + 1e-9)) {
+        x1 = r11 > 0 ? c1 / r11 : 0.0; x2 = 0.0;
+    } else {
+        x1 = (c1 * r22 - c2 * r12) / det;
+        x2 = (r11 * c2 - r12 * c1) / det;
+    }
+    if (x2 > 0.97) x2 = 0.97;
+    if (x2 < -0.97) x2 = -0.97;
+    double lim = (1 - x2) * 0.995;
+    if (x1 > lim) x1 = lim;
+    if (x1 < -lim) x1 = -lim;
+    *a1 = x1; *a2 = x2;
+}
+
+static const frame_t *sort_fr;
+static int by_energy(const void *a, const void *b) {
+    int i = *(const int *)a, j = *(const int *)b;
+    if (sort_fr[i].e != sort_fr[j].e) return sort_fr[i].e > sort_fr[j].e ? -1 : 1;
+    return i - j;
+}
+
+// x: nframes * 16 samples; out: npred x (a1, a2). npred <= 8. Returns 0, or -1 without memory.
+#ifdef _WIN32
+__declspec(dllexport)
+#endif
+int k64adpcm_design(const int32_t *x, int nframes, int npred, int iters, int np_order, double *out) {
+    frame_t *fr = malloc(sizeof *fr * (size_t)(nframes ? nframes : 1));
+    int *order = malloc(sizeof *order * (size_t)(nframes ? nframes : 1));
+    if (!fr || !order) { free(fr); free(order); return -1; }
+    for (int f = 0; f < nframes; f++) {
+        frame_t *t = &fr[f];
+        for (int i = 0; i < 5; i++) t->s[i] = 0;
+        t->e = 0;
+        for (int j = 0; j < 16; j++) {
+            int n = f * 16 + j;
+            double x0 = x[n], m1 = n >= 1 ? x[n - 1] : 0, m2 = n >= 2 ? x[n - 2] : 0;
+            t->s[0] += m1 * m1; t->s[1] += m1 * m2; t->s[2] += m2 * m2;
+            t->s[3] += m1 * x0; t->s[4] += m2 * x0;
+            t->e += x0 * x0;
+        }
+        order[f] = f;
+    }
+    sort_fr = fr;
+    qsort(order, (size_t)nframes, sizeof *order, by_energy);
+    int n = 0;
+    for (int i = 0; i < nframes && n < npred; i++) {
+        double a1, a2;
+        lpc2_sums(fr[order[i]].s, &a1, &a2);
+        int distinct = 1;
+        for (int q = 0; q < n; q++)
+            if (!(fabs(a1 - out[2 * q]) + fabs(a2 - out[2 * q + 1]) > 0.05)) distinct = 0;
+        if (distinct) { out[2 * n] = a1; out[2 * n + 1] = a2; n++; }
+    }
+    for (; n < npred; n++) out[2 * n] = out[2 * n + 1] = 0.0;
+    for (int it = 0; it < iters; it++) {
+        double sum[8][5] = {{0}};
+        int used[8] = {0};
+        for (int f = 0; f < nframes; f++) {
+            int best = 0;
+            double be = 0;
+            for (int q = 0; q < npred; q++) {
+                double a1 = out[2 * q], a2 = out[2 * q + 1], d[16], e;
+                for (int j = 0; j < 16; j++) {
+                    int s = f * 16 + j;
+                    double x0 = x[s], m1 = s >= 1 ? x[s - 1] : 0, m2 = s >= 2 ? x[s - 2] : 0;
+                    double v = x0 - a1 * m1 - a2 * m2;
+                    d[j] = v * v;
+                }
+                if (np_order) {
+                    double r[8];
+                    for (int j = 0; j < 8; j++) r[j] = d[j] + d[8 + j];
+                    e = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+                } else {
+                    e = 0;
+                    for (int j = 0; j < 16; j++) e += d[j];
+                }
+                if (q == 0 || e < be) { be = e; best = q; }
+            }
+            for (int i = 0; i < 5; i++) sum[best][i] += fr[f].s[i];
+            used[best] = 1;
+        }
+        for (int q = 0; q < npred; q++)
+            if (used[q]) lpc2_sums(sum[q], &out[2 * q], &out[2 * q + 1]);
+    }
+    free(fr);
+    free(order);
+    return 0;
 }
 
 // Beam-search variant (k64adpcm.encode_all(beam=W), same as k64adpcm.encode_frame_beam): per
@@ -245,4 +344,23 @@ int64_t k64vadpcm_decode(const uint8_t *data, int64_t nbytes, int nfr, int nfile
     }
   }
   return bit;
+}
+
+// ---- k64vhuf.encode_block: Huffman record of nf 9-byte frames (MSB first, padded to 16 bits) ----
+#ifdef _WIN32
+__declspec(dllexport)
+#endif
+int k64vhuf_block(const unsigned char *f, int nf, const unsigned short *hc, const unsigned char *hl,
+                  const unsigned short *pc, const unsigned char *pl, unsigned char *out) {
+    unsigned long long acc = 0;
+    int n = 0, p = 0;
+    for (int i = 0; i < nf * 9; i++) {
+        int h = i % 9 == 0, s = f[i], l = h ? hl[s] : pl[s];
+        acc = acc << l | (h ? hc[s] : pc[s]);
+        n += l;
+        while (n >= 8) { n -= 8; out[p++] = (unsigned char)(acc >> n); }
+    }
+    if (n) out[p++] = (unsigned char)(acc << (8 - n));
+    if (p & 1) out[p++] = 0;
+    return p;
 }

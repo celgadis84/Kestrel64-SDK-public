@@ -1,3 +1,6 @@
+if(NOT TARGET k64_sdl)   # no compat/libc in this release (see the top CMakeLists.txt)
+  return()
+endif()
 k64_add_rom(NAME 75_sdl SOURCES main.c LIBS k64_sdl TITLE "K64 75 SDL")
 # A/B test builds (tools/test): same frozen frame through the RDP and the CPU presenter
 foreach(m RDP CPU)

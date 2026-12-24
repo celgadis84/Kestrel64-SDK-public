@@ -36,7 +36,9 @@
     .def cpool   $gp            // next scratch cache entry (reference = address / 8)
     .def fanidx  $gp            // fan: index of vi
     .def cplane  $s6            // CLIP_PLANE_TABLE entry: mask, coordinate offset, mode
-    .def cmode   $s7            // 1 = W - C, 2 = 4W (guard band)
+    .def cmode   $s7            // bits 4..0: shift of C (0, or 2 for the 4W guard band);
+                                // sign (bit 31): -1 = W - C
+    .def coff    $v1            // byte offset of the plane's coordinate (x 0, y 2, z 4)
     .def olist   $t9            // output list, its count
     .def ocount  $t8
     .def prevv   $a2            // previous vertex of the edge, its distance
@@ -48,10 +50,40 @@
     .def dden    $t3
     .def dcnt    $t4
     .def dquot   $t5
+// \ref = vertex reference -> \out = plane distance, s15.16: W +- C, or W +- C/4 for the guard
+// band (the 4W plane scaled by 1/4: same crossing point, no overflow). Branchless; clobbers
+// t0, t2, t3, t4.
+    .macro  clip_d ref, out
+    sll     $t0, \ref, 3
+    addu    $t2, $t0, coff
+    lh      \out, 0x00($t2)             // C
+    lhu     $t3, 0x08($t2)
+    lh      $t2, 0x06($t0)              // W
+    lhu     $t4, 0x0E($t0)
+    sll     \out, \out, 16
+    or      \out, \out, $t3
+    srav    \out, \out, cmode
+    sra     $t3, cmode, 31
+    xor     \out, \out, $t3
+    subu    \out, \out, $t3
+    sll     $t2, $t2, 16
+    or      $t2, $t2, $t4
+    addu    \out, \out, $t2
+    .endm
     .overlay clip, OVL_SLOT
 // Clipping (entered through tri_clip_ovl).
 tri_clip:
+    // $t3 = 0 (tri_clip_ovl): this load put the overlay over plain VTX code, whose tail past
+    // OVL_CLIP_END is still in the slot. VTX (and RAWRUN) then enter clip_vtx_head, which
+    // reloads only the head; any other overlay load resets the entry (ovl_load).
+    bnez    $t3, clip_go
     move    cret, tret
+    li      $t3, clip_vtx_head
+.ifdef RAWRUN
+    sh      $t3, cmd_table + 14($zero)
+.endif
+    sh      $t3, cmd_table + 4($zero)
+clip_go:
     move    cplanes, $t4
     li      clist, CLIP_LISTS
     srl     $t0, w0, 16
@@ -67,21 +99,23 @@ clip_plane:
     and     $t0, $t0, cplanes
     beqz    $t0, clip_plane_next
     nop
-    lbu     cmode, 3(cplane)            // mode: 1 = W - C, 2 = 4W
+    lbu     $t0, 3(cplane)              // mode: bit 0 = W - C, bit 1 = 4W (C / 4)
+    lbu     coff, 2(cplane)             // byte offset of the coordinate (x 0, y 2, z 4)
+    andi    $t1, $t0, 2                 // cmode: low 5 bits = shift of C (0 or 2), sign
+    andi    $t0, $t0, 1                 // bit = negate C
+    subu    $t0, $zero, $t0
+    sll     $t0, $t0, 5
+    or      cmode, $t0, $t1
     xori    olist, clist, 0x10          // output list
     li      ocount, 0                   // output count
     addu    $t0, clist, ccount
     lbu     prevv, -1($t0)              // previous vertex = the last one
-    jal     clip_dist
-    move    $t0, prevv
-    move    prevd, $t1                  // its distance
+    clip_d  prevv, prevd                // its distance
     li      eidx, 0
 clip_edge:
     addu    $t0, clist, eidx
     lbu     curv, 0($t0)                // current vertex
-    jal     clip_dist
-    move    $t0, curv
-    move    curd, $t1
+    clip_d  curv, curd
     slt     $t2, prevd, $zero           // previous outside
     slt     $t3, curd, $zero            // current outside
     beq     $t2, $t3, clip_keep
@@ -145,31 +179,6 @@ tri_sub:
     j       tri_go
     move    tret, $ra
 
-// $t0 = vertex reference -> $t1 = plane distance, s15.16: W +- C, or W +- C/4 for the guard
-// band (the 4W plane scaled by 1/4: same crossing point, no overflow). Clobbers t0, t2, t3.
-clip_dist:
-    sll     $t0, $t0, 3
-    lbu     $t3, 2(cplane)              // byte offset of the coordinate (x 0, y 2, z 4); read
-    addu    $t2, $t0, $t3               // here, not kept in $a0: tri_go's flat shade reads w0
-    lh      $t1, 0x00($t2)              // C
-    lhu     $t3, 0x08($t2)
-    sll     $t1, $t1, 16
-    or      $t1, $t1, $t3
-    andi    $t3, cmode, 2
-    beqz    $t3, clip_dist_sign
-    andi    $t3, cmode, 1
-    sra     $t1, $t1, 2
-clip_dist_sign:
-    beqz    $t3, clip_dist_w
-    lh      $t2, 0x06($t0)              // W
-    subu    $t1, $zero, $t1
-clip_dist_w:
-    lhu     $t3, 0x0E($t0)
-    sll     $t2, $t2, 16
-    or      $t2, $t2, $t3
-    jr      $ra
-    addu    $t1, $t1, $t2
-
 // New vertex where the edge in -> out crosses the plane, appended to the output list.
 // $t0 = inside reference, $t1 = outside reference, $t2 = inside distance (>= 0), $t3 =
 // outside distance (< 0). Clobbers t0-t5 and v4-v13.
@@ -182,31 +191,72 @@ clip_isect:
     ldv     vcf[0], 0x08($t0)
     luv     vattr[0], 0x20($t0)
     llv     vattr[8], 0x24($t0)
+    // t = d_in / (d_in - d_out) in 0.16 through the vector reciprocal (as vtx_loop's 1/W):
+    // D = d_in - d_out and N = d_in are read as s15.16, t = N * (1/D) with one Newton step.
+    // D < 2^31 (halved when the subtraction overflows), D >= 2^16 (both scaled up when
+    // smaller) so 1/D fits s15.16. t is a function of (in, out) only, so an edge shared by
+    // two triangles is still cut at the same point in both.
+    subu    dden, dnum, dden
+    bgez    dden, clip_div_pos
+    nop
+    srl     dden, dden, 1
+    srl     dnum, dnum, 1
+clip_div_pos:
+    srl     $t0, dden, 16
+    bnez    $t0, clip_div_big
+    nop
+    sll     dden, dden, 15
+    sll     dnum, dnum, 15
+clip_div_big:
+    .macro  clip_norm bits, sh, lbl     // D >= 2^bits: D, N >>= sh
+    srl     $t0, dden, \bits
+    beqz    $t0, \lbl
+    nop
+    srl     dden, dden, \sh
+    srl     dnum, dnum, \sh
+\lbl:
+    .endm
+    clip_norm 25, 8, clip_n8            // D into [2^15, 2^17): 1/D keeps 16 bits in s15.16
+    clip_norm 21, 4, clip_n4
+    clip_norm 19, 2, clip_n2
+    clip_norm 18, 1, clip_n1
+    clip_norm 17, 1, clip_n0
+    srl     $t0, dden, 16
+    mtc2    $t0, vni[0]                 // D int, frac
+    mtc2    dden, vnf[0]
+    srl     $t0, dnum, 16
+    mtc2    $t0, vin[0]                 // N int, frac
+    mtc2    dnum, vscr[0]
+    vrcph   vrci[0], vni[0]
+    vrcpl   vrcf[0], vnf[0]
+    vrcph   vrci[0], vzero[0]
+    vmudn   vrcf, vrcf, vconst[2]
+    vmadh   vrci, vrci, vconst[2]
+    vmadn   vrcf, vzero, vzero[0]
+    vmudl   vtmp, vnf, vrcf             // Newton: 1/D * (2 - D * 1/D)
+    vmadm   vtmp, vni, vrcf
+    vmadn   vnf, vnf, vrci
+    vmadh   vni, vni, vrci
+    vsubc   vnf, vzero, vnf
+    vsub    vni, vzero, vni
+    vadd    vni, vni, vconst[2]
+    vmudl   vtmp, vrcf, vnf
+    vmadm   vtmp, vrci, vnf
+    vmadn   vrcf, vrcf, vni
+    vmadh   vrci, vrci, vni
+    vmudl   vtmp, vscr, vrcf            // t = N * 1/D: fraction in vtmp, integer in vscr
+    vmadm   vtmp, vin, vrcf
+    vmadn   vtmp, vscr, vrci
+    vmadh   vscr, vin, vrci
+    mfc2    $t0, vscr[0]                // N < D, so t < 1: an estimate that rounds up to
+    beqz    $t0, clip_div_ok            // 1.0 is clamped to 0xFFFF
+    li      $t0, 0xFFFF
+    mtc2    $t0, vtmp[0]
+clip_div_ok:
     ldv     vni[0], 0x00($t1)           // outside
     ldv     vnf[0], 0x08($t1)
     luv     vin[0], 0x20($t1)
     llv     vin[8], 0x24($t1)
-    // t = d_in / (d_in - d_out) in 0.16, restoring division (needs d_in - d_out < 2^31)
-    subu    dden, dnum, dden
-    bgez    dden, clip_div_ok
-    li      dcnt, 16
-    srl     dden, dden, 1
-    srl     dnum, dnum, 1
-clip_div_ok:
-    li      dquot, 0
-clip_div:
-    sll     dnum, dnum, 1
-    sltu    $t0, dnum, dden
-    xori    $t0, $t0, 1
-    sll     dquot, dquot, 1
-    or      dquot, dquot, $t0
-    beqz    $t0, clip_div_next
-    addiu   dcnt, dcnt, -1
-    subu    dnum, dnum, dden
-clip_div_next:
-    bnez    dcnt, clip_div
-    nop
-    mtc2    dquot, vtmp[0]
     // new = in + (out - in) * t: clip in 32 bits, attributes in 16 (S/T deltas must fit s16)
     vsubc   vnf, vnf, vcf
     vsub    vni, vni, vci
@@ -273,6 +323,7 @@ clip_div_next:
     .undef fanidx
     .undef cplane
     .undef cmode
+    .undef coff
     .undef olist
     .undef ocount
     .undef prevv
@@ -284,6 +335,25 @@ clip_div_next:
     .undef dden
     .undef dcnt
     .undef dquot
+
+// VTX / RAWRUN while this overlay sits over plain VTX code (armed by tri_clip): VTX's tail past
+// OVL_CLIP_END never left the slot, so only [OVL_SLOT, OVL_CLIP_END) comes back: VTX's
+// OVL_TABLE entry with the clip overlay's length code. ovl_dma runs resident, so the DMA may
+// overwrite this code; it returns to cmd_vtx with the command's registers kept (as ovl_stub).
+    .equ CLIP_VTX_DLEN, ((OVL_VTX_END - OVL_SLOT - 1) >> 3) - ((OVL_CLIP_END - OVL_SLOT - 1) >> 3)
+clip_vtx_head:
+    lw      $t2, OVL_TABLE + OVL_VTX($zero)
+    lui     $t1, CLIP_VTX_DLEN << 8
+    sw      $zero, OVL_RESIDENT($zero)
+    subu    $t2, $t2, $t1
+    li      $t1, cmd_vtx
+.ifdef RAWRUN
+    sh      $t1, cmd_table + 14($zero)
+.endif
+    sh      $t1, cmd_table + 4($zero)
+    li      $ra, OVL_SLOT
+    j       ovl_dma
+    li      $t1, 0x1000 + OVL_SLOT
     .balign 8
 OVL_CLIP_END:
     .text

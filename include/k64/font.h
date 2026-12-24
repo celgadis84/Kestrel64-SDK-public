@@ -130,3 +130,6 @@ void k64_font_target(k64_kgfx_list_t *l, k64_textbuf_t *b);
 // the RSP, the same path as k64_ui_needle); nothing is drawn by the CPU. Only under k64_font_target.
 // Set it before the draw and back to 1 after; flat rectangles (k64_ui_rect, bars) should be drawn at xs = 1.
 void k64_font_set_xscale(float xs, int pivot_x);
+// Same for both axes: x' = pivot_x + (x - pivot_x) * xs, y' = pivot_y + (y - pivot_y) * ys, sizes scaled. Used for text of
+// another size than the baked one (HUD text widgets); k64_font_set_scale(1, 1, 0, 0) is off. set_xscale = ys 1.
+void k64_font_set_scale(float xs, float ys, int pivot_x, int pivot_y);

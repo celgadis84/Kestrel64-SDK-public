@@ -297,6 +297,65 @@ void k64_model_matmode_default(k64_model_matmode_t *d) {
   d->cull = K64_KGFX_CULL_BACK | K64_KGFX_LIGHTING;
 }
 
+// Equal RDP words, compared from the last (the first is often a SYNC_PIPE every block shares).
+static inline bool words_eq(const u64 *a, const u64 *b, u32 n) {
+  while (n--) if (a[n] != b[n]) return false;
+  return true;
+}
+
+// Block = [SYNC_PIPE + TMEM load, or SYNC_PIPE alone] [other modes] [combiner]. The load starts
+// with its own SYNC_PIPE: earlier batches' triangles may still be in the pipe.
+u32 k64_model_mat_block(u64 *c, const k64_model_matmode_t *md, const k64_tex_t *t, u32 matflags) {
+  u32 n = 0;
+  u64 om = md->om, cc = md->cc_flat;
+  if ((matflags & K64_MODEL_MAT_TEXTURED) && t && t->pixels) {   // external, not bound yet: no load
+    u32 wrap = (matflags & K64_MODEL_MAT_WRAP) ? K64_TEX_WRAP : K64_TEX_CLAMP;
+    n += k64_tex_load_cmds(c + n, 0, 0, t, wrap, wrap);
+    bool mip = k64_tex_levels(t) > 1;
+    om = (mip ? md->om_mip : md->om) | k64_tex_tlut_mode(t);
+    cc = mip ? md->cc_mip : md->cc_tex;
+    if (t->flags & K64_TEX_ALPHA) {                              // cutout
+      om |= K64_OM_ALPHA_COMPARE;
+      // AA modes (ALPHA_CVG_SEL) hand the compare the coverage, not the texel alpha: tex-edge
+      if (om & K64_OM_ALPHA_CVG_SEL) om |= K64_OM_CVG_X_ALPHA;
+    }
+  } else {
+    c[n++] = k64_rdpc_sync_pipe();
+  }
+  u32 pre = n;
+  if (om & K64_OM_ALPHA_COMPARE) c[n++] = k64_rdpc_blend_color(0x80);   // threshold
+  c[n++] = k64_rdpc_other_modes(om);
+  c[n++] = k64_rdpc_combine(cc);
+  K64_ASSERT(n <= K64_MODEL_MAT_RDP_WORDS);   // the block must fit its slot (mip textures load more)
+  k64_dcache_writeback(c, n * sizeof(u64));
+  return n | pre << 8 | (n * sizeof(u64) <= 256 ? MAT_SHORT : 0);
+}
+
+K64_INLINE void block_send(k64_kgfx_list_t *l, const k64_model_matmode_t *md, const u64 *c, u32 info,
+                           u32 matflags, const k64_tex_t *t, k64_model_batchstate_t *s) {
+  u32 n = info & 0xFF, pre = (info >> 8) & 0xFF;
+  bool same_load = s->load == c || (s->load && s->nload == pre && words_eq(s->load, c, pre));
+  bool same_modes = s->modes == c + pre || (s->modes && s->nmodes == n - pre && words_eq(s->modes, c + pre, n - pre));
+  if (!same_load) {
+    if (info & MAT_SHORT) rdp_piece(l, c, n);
+    else k64_kgfx_rdp(l, c, n * sizeof(u64));
+  } else if (!same_modes) {   // same texture, other modes: the load's SYNC_PIPE, then the modes
+    rdp_piece(l, c, 1);
+    rdp_piece(l, c + pre, n - pre);
+  }
+  s->load = c; s->nload = pre; s->modes = c + pre; s->nmodes = n - pre;
+  bool tex = (matflags & K64_MODEL_MAT_TEXTURED) != 0;
+  u32 tri = tex ? md->tri_flags : md->tri_flags & ~(u32)K64_TRI_TEX;
+  u32 tile = tex ? K64_KGFX_LEVELS(t ? k64_tex_levels(t) : 1) : 0;
+  if (tri != s->tri || tile != s->tile || md->cull != s->cull) k64_kgfx_geommode(l, tri, tile, md->cull);
+  s->tri = tri; s->tile = tile; s->cull = md->cull;
+}
+
+void k64_model_block_draw(k64_kgfx_list_t *l, const k64_model_matmode_t *md, const u64 *c, u32 info,
+                          u32 matflags, const k64_tex_t *t, k64_model_batchstate_t *s) {
+  block_send(l, md, c, info, matflags, t, s);
+}
+
 void k64_model_set_matmode(k64_model_t *m, const k64_model_matmode_t *mode) {
   if (mode) m->mode = *mode;
   else k64_model_matmode_default(&m->mode);
@@ -305,28 +364,9 @@ void k64_model_set_matmode(k64_model_t *m, const k64_model_matmode_t *mode) {
     u64 *c = m->mrdp + i * K64_MODEL_MAT_RDP_WORDS;
     const k64_model_mat_t *mt = &m->mats[i];
     const k64_tex_t *t = &m->mtex[i];
-    u32 n = 0;
-    u64 om = md->om, cc = md->cc_flat;
-    // Block = [SYNC_PIPE + TMEM load, or SYNC_PIPE alone] [other modes] [combiner]. The load
-    // starts with its own SYNC_PIPE: earlier batches' triangles may still be in the pipe.
-    if ((mt->flags & K64_MODEL_MAT_TEXTURED) && t->pixels) {   // external, not bound yet: no load
-      u32 wrap = (mt->flags & K64_MODEL_MAT_WRAP) ? K64_TEX_WRAP : K64_TEX_CLAMP;
-      n += k64_tex_load_cmds(c + n, 0, 0, t, wrap, wrap);
-      bool mip = k64_tex_levels(t) > 1;
-      om = (mip ? md->om_mip : md->om) | k64_tex_tlut_mode(t);
-      cc = mip ? md->cc_mip : md->cc_tex;
-      if (t->flags & K64_TEX_ALPHA) om |= K64_OM_ALPHA_COMPARE;   // cutout
-    } else {
-      c[n++] = k64_rdpc_sync_pipe();
-    }
-    u32 pre = n;
-    if (om & K64_OM_ALPHA_COMPARE) c[n++] = k64_rdpc_blend_color(0x80);   // threshold
-    c[n++] = k64_rdpc_other_modes(om);
-    c[n++] = k64_rdpc_combine(cc);
     // Same load / same modes as the batch before: k64_model_draw_mats leaves them out when that
     // batch was the last one drawn (or every batch in between was empty and the same too).
-    K64_ASSERT(n <= K64_MODEL_MAT_RDP_WORDS);   // the block must fit its slot (mip textures load more)
-    u32 flags = n | pre << 8 | (n * sizeof(u64) <= 256 ? MAT_SHORT : 0);
+    u32 flags = k64_model_mat_block(c, md, t, mt->flags), n = flags & 0xFF, pre = (flags >> 8) & 0xFF;
     if (i) {
       const u64 *p = c - K64_MODEL_MAT_RDP_WORDS;
       u32 pn = m->mrdp_n[i - 1] & 0xFF, ppre = (m->mrdp_n[i - 1] >> 8) & 0xFF;
@@ -334,7 +374,6 @@ void k64_model_set_matmode(k64_model_t *m, const k64_model_matmode_t *mode) {
       if (pn - ppre == n - pre && !__builtin_memcmp(p + ppre, c + pre, (n - pre) * sizeof(u64))) flags |= MAT_SAME_MODES;
     }
     m->mrdp_n[i] = flags;
-    k64_dcache_writeback(c, n * sizeof(u64));
   }
   mat_draw_lists(m);
   if (m->rigid) rigid_bodies(m);          // the instancing lists carry the old blocks
@@ -383,32 +422,19 @@ void k64_model_draw_mats(k64_kgfx_list_t *l, const k64_model_t *m, u32 lod) {
   }
 }
 
-// Equal RDP words, compared from the last (the first is often a SYNC_PIPE every block shares).
-static inline bool words_eq(const u64 *a, const u64 *b, u32 n) {
-  while (n--) if (a[n] != b[n]) return false;
-  return true;
+void k64_model_draw_geom(k64_kgfx_list_t *l, const k64_model_t *m, u32 lod) {
+  if (lod >= m->nlods) lod = m->nlods - 1;
+  const u32 *dl = m->mdraw[lod];
+  for (u32 j = 0, nd = m->mdraw_n[lod]; j < nd; j++) {
+    k64_model_bones(l, m);
+    k64_kgfx_call(l, m->cmds[lod][m->cur] + m->mats[dl[j] & 0xFFFF].first[lod]);
+  }
 }
 
 void k64_model_draw_batch(k64_kgfx_list_t *l, const k64_model_t *m, u32 lod, u32 i, k64_model_batchstate_t *s) {
   if (lod >= m->nlods) lod = m->nlods - 1;
   const k64_model_mat_t *mt = &m->mats[i];
-  u32 f = m->mrdp_n[i], n = f & 0xFF, pre = (f >> 8) & 0xFF;
-  const u64 *c = m->mrdp + i * K64_MODEL_MAT_RDP_WORDS;
-  bool same_load = s->load == c || (s->load && s->nload == pre && words_eq(s->load, c, pre));
-  bool same_modes = s->modes == c + pre || (s->modes && s->nmodes == n - pre && words_eq(s->modes, c + pre, n - pre));
-  if (!same_load) {
-    if (f & MAT_SHORT) rdp_piece(l, c, n);
-    else k64_kgfx_rdp(l, c, n * sizeof(u64));
-  } else if (!same_modes) {   // same texture, other modes: the load's SYNC_PIPE, then the modes
-    rdp_piece(l, c, 1);
-    rdp_piece(l, c + pre, n - pre);
-  }
-  s->load = c; s->nload = pre; s->modes = c + pre; s->nmodes = n - pre;
-  bool tex = (mt->flags & K64_MODEL_MAT_TEXTURED) != 0;
-  u32 tri = tex ? m->mode.tri_flags : m->mode.tri_flags & ~(u32)K64_TRI_TEX;
-  u32 tile = tex ? K64_KGFX_LEVELS(k64_tex_levels(&m->mtex[i])) : 0;
-  if (tri != s->tri || tile != s->tile || m->mode.cull != s->cull) k64_kgfx_geommode(l, tri, tile, m->mode.cull);
-  s->tri = tri; s->tile = tile; s->cull = m->mode.cull;
+  block_send(l, &m->mode, m->mrdp + i * K64_MODEL_MAT_RDP_WORDS, m->mrdp_n[i], mt->flags, &m->mtex[i], s);
   k64_model_bones(l, m);
   k64_kgfx_call(l, m->cmds[lod][m->cur] + mt->first[lod]);
 }

@@ -180,6 +180,9 @@ function(_k64_kgfx_top pvar tvar dir)
   set(${tvar} ${top} PARENT_SCOPE)
 endfunction()
 
+option(K64_KGFX_SCHED "k64_library kgfx variants: reschedule the hot loops for each piece set (tools/kgfx_sched.py, needs node + ../rspl)" ON)
+set(K64_KGFX_SCHED_ITERS 60000 CACHE STRING "kgfx_sched.py search steps per region and seed (deterministic)")
+
 # k64_library(<out-var> [KGFX <preset | PIECE>...] [MIXER_VOICES n])
 # A libk64 built for one game: the kgfx pieces it takes (presets and pieces of
 # src/rsp/kgfx/PIECES, docs/KGFX.md "Pieces"; C code sees K64_KGFX_<PIECE>=1; no KGFX: the
@@ -223,6 +226,20 @@ function(k64_library out)
       target_compile_definitions(${t} PUBLIC K64_KGFX_${f}=1)
     endforeach()
     _k64_kgfx_top(flags top ${CMAKE_BINARY_DIR}/kgfx/${t} ${L_KGFX})
+    if(K64_KGFX_SCHED)
+      # per-variant scheduling (docs/KGFX.md "Per-variant scheduling"): the top file flattened,
+      # the piece conditionals resolved for this selection, the hot loops rescheduled by RSPL
+      # (tools/kgfx_sched.py, deterministic, cached by hash). Assembles like the top file
+      # where nothing is cheaper. The standard libk64 (K64_KGFX) is not touched.
+      set(flat ${CMAKE_BINARY_DIR}/kgfx/${t}/kgfx_sched.S)
+      file(GLOB kgfx_srcs ${K64_SDK_DIR}/src/rsp/kgfx/*.S ${K64_SDK_DIR}/src/rsp/*.inc)
+      add_custom_command(OUTPUT ${flat}
+        COMMAND ${K64_PYTHON} ${K64_SDK_DIR}/tools/kgfx_sched.py ${top} -o ${flat}
+                --iters ${K64_KGFX_SCHED_ITERS}
+        DEPENDS ${top} ${kgfx_srcs} ${K64_SDK_DIR}/tools/kgfx_sched.py ${K64_SDK_DIR}/tools/rsp_sched.mjs
+        VERBATIM)
+      set(top ${flat})
+    endif()
     k64_add_ucode(${t} kgfx ${top})
     foreach(u kvid ksdf ksdfr kpost k2d kulc kulw krc)
       k64_add_ucode(${t} ${u} ${K64_SDK_DIR}/src/rsp/${u}.S)

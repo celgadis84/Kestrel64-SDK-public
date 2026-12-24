@@ -243,6 +243,46 @@ function, measured before / after, output unchanged):
 - Remaining in the profiles is mostly waiting (RSP / VI); fmath matrix product is already
   register-resident. Next CPU work comes from new profiles (mixer build, per-game code).
 
+## In progress — RSP microcode optimisation pass with RSPL (user, 2026-12-15)
+
+Engine presets, `prof_rsp.py --timing`, 120 fields, base SDK bb8caa0d: plat3d 30.80M cycles
+(tri setup 56%, vtx 21%), fps 30.62M (tri 39%, vtx 23%, clip 21%), city_2p 73.62M (tri 37%,
+clip 26%, vtx 19%), tps_2p 87.57M, shmup 4.74M (non-kgfx ucode 44%, audio 24%). The RSPL
+scheduler already covered the hot regions (KGFX.md), so wins now come from algorithm changes.
+- Done: clip t by vector reciprocal (8df8b148), inline branchless plane distance (26cc0131):
+  city_2p −6.9%, fps −5.8%, plat3d −3.1%.
+- Done (2026-12-15, second round):
+  - 04_rsp prints an FNV hash of the RSP setup / clip words, so a ucode change can be checked
+    bit for bit (668e5d9d).
+  - Partial VTX reload after the clip overlay (71cb8821): city_2p 68.42M (−0.15%), tps_2p
+    87.27M, bit-identical.
+  - plat3d's 66.7 ms `pmax` is already at bb8caa0d: one frame at the game-over / continue scene
+    change in the self-test gameflow, not the clip.
+  - Validation: 04_rsp PASS (hashes `b841ddaf` / `a0a0ebfe`), demo 11 4608/4608 buffers ok, and
+    the plat3d / fps / city_2p / tps_2p / shmup / fight3d self-tests PASS.
+- Round 3 (2026-12-15, KGFX.md "CMD2 and per-game composition"):
+  - CMD2 piece (eafdcf58). `CMDBUF` is split into two 128-byte halves, one per call depth parity,
+    so `RET` resumes the caller with no DMA. Cost: +32 B IMEM.
+  - Engine ROMs each link their own libk64 + kgfx (engine d275270), default NOCOLIDX CMD2.
+  - Results against std: fps −1.9%, city_2p −2.2%, tps_2p −0.8%, shmup −1.4%; plat3d and
+    fight3d unchanged. RDP output bit-identical.
+  - Measured and not built: tri snakes (≤1-1.5% RSP); occlusion plane (city_2p 3.2% of
+    triangles and 1.2% of RDP with the best occluder per view, tps_2p 0.4%); automatic NOFOG; REJ.
+- Round 4 (2026-12-15, KGFX.md "Per-variant scheduling"):
+  - `tools/kgfx_sched.py` (d4ccf842) builds each `k64_library` variant as a flat source. The
+    piece ifdefs are resolved and `vtx` / `light` are rescheduled by RSPL. Deterministic, cached
+    by hash. The std output is unchanged.
+  - NOFOG `vtx_iter`: 56 → 53 model cycles. Measured −0.9..−1.4% on the same workload, and
+    −1.3..−2.5% per triangle against the default. Round 3's "NOFOG is slower" was the field
+    mix. Engine (5cf16df): plat3d, tps and fight3d take NOFOG; RDP output is identical.
+  - `aud_gather` rescheduled (b085e62f): −9.8% in that loop, demo 11 RSP −5.6%, bit-exact.
+  - REJ: hot loops identical, no change. Two-triangle setup: still doesn't fit; at most 304 B
+    free vs ~480 B.
+- Left:
+  - Two-triangle lane-parallel setup: needs ~480 B. It would need something moved out of
+    resident IMEM into an overlay first.
+  - The AUDIO DMEM slot (1136/1144 B, wrapping voices); `aud_pos_ok` (9% of demo 11).
+
 ## Idea — baked geometry format for the RSP (user, 2026-11-02; not started)
 
 Static geometry is baked offline (models, ported static lists), so the command format is
@@ -445,6 +485,12 @@ Main game done 2026-11-12 (see the "Done" entry above). Left:
 - check by hand with a pad (tested headless with `K64_KART_TEST` only): the standings
   screens, 2P on courses 0/1/3, tight bends (minimum radius 17-26 vs track half-width 46).
 
+## Open — scaled text shows slivers of neighbouring glyphs (2026-12-24)
+
+Seen in a game HUD made with the engine: text drawn with `k64_font_set_scale` shows bits of other letters at the glyph
+edges. Probable cause: the bilinear filter reads the next glyph's texels in the atlas. Options: one empty texel around
+every glyph in the font baker, or a half-texel inset of the rectangle. Not investigated.
+
 ## Near term — kgfx
 
 **k2d: LOAD_BLOCK for full-pitch bands — done 2026-11-14.** TILE records (32 × 32 CI8) and TEX
@@ -589,6 +635,31 @@ game's command trace (was `tools/kgfx_layout.py`).
    ROM 40.9 -> 15.7 MB, same picture). Runs of pages done (one read per run of consecutive
    pages: altar view 832 pages in 662 reads, same picture). Left: a hardware measurement
    (SC64 / EverDrive) only; prefetch / pinned levels if the card turns out slow.
+
+## Done — network play over the cart's USB (user, 2026-12-17; done 2026-12-17, docs/NET.md)
+
+Online games through a PC that relays the cart's USB packets, speaking **N64-NetLib** (github.com/buu342/N64-NetLib, WTFPL; our own wire-compatible code).
+Checked in the NetLib / UNFLoader sources; corrections to the first summary: the console library does **no** sequencing (the PC client and the servers run seq / ack / resend; the
+console writes zeros there), the PC client never resends what the console sends, connect / disconnect are game defined (only type 0 = heartbeat / ack is reserved),
+and a client number is 1..32 (bit n-1 of the recipients mask; the original console `netlib_send` uses bit n by mistake).
+
+- `k64/net.h`, `src/rt/net.c`: header, sequence arithmetic with wrap-around, the UDPHandler engine (`k64_net_link_t`), session API with big-endian write / bounds-checked read helpers,
+  output queue, UP / LOST state, tethered (real console) and direct modes; transport through a callback struct, no heap, no blocking. Host test `tools/test/net_host_test.c` (PASS).
+- `src/rt/net_usb.c` + `k64_usb_send` / `k64_usb_recv`: UNFLoader datatype 0x27 and heartbeat on the SummerCart64 / 64drive (untested on hardware; the SC64 read-status decode now follows
+  UNFLoader). Demo 39 and `tools/k64usb.py` unchanged. EverDrive: not written, requirements in docs/NET.md.
+- kestrel64 `--net host:port` / `KESTREL_NET`: the emulated SC64 USB is a FIFO bridged to UDP with the PC client's behaviour (off = no code runs, no cost).
+- `tools/k64netserver.py` (UDP relay with up to 32 player slots, 127.0.0.1 by default), demo `112_netroom`, `tools/k64netsim.py`.
+- Measured (4 emulators + server on one PC, scripted pads, 40 s): 2 and 4 players PASS clean and with 80 ms RTT + 20 ms jitter + 5 % loss each way (all consoles end with the same hash);
+  794 B/s up per player (24-byte state packet at 30 Hz), 795 down per other player; net CPU per frame 41 us (2 players) / 75 us (4), worst 166 us.
+- Left: a ROM built with NetLib's own `netlib.c` + `usb.c` against `kestrel64 --net`; real hardware (SC64 / 64drive); the EverDrive 64 (needs its USB register description and
+  proof that the cart has USB at all); NetLib's real server and browser; a port that uses it.
+
+## Idea — picolibc instead of newlib (noted 2026-12-17; not started)
+
+The C++ toolchain (`gcc-cxx`, GCC 16.2) ships newlib, and its libstdc++ is built against it. picolibc is smaller (tinystdio
+printf, no per-thread reent block, lighter malloc): a few to tens of KB of code and RAM, not measured. Speed hardly changes (the
+C library is about 1-2 % of a game frame, mostly memory copies). Cost: rebuild libstdc++ for picolibc and check what the ports
+use of newlib (errno slot, file calls, the thread stand-ins). Worth it first for C-only ports or when a port runs short of RAM.
 
 ## Medium term
 
