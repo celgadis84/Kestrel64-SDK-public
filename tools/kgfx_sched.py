@@ -100,11 +100,12 @@ def resolve(lines, pieces, taken):
 
 
 def schedule(flat_path, regions, iters, seeds):
-    """Each region: one annealing run per seed (fixed steps), the cheapest result kept."""
+    """Each region: one annealing run per seed (fixed steps), the cheapest result kept. Returns the log lines and False when
+    something was missing (node, RSPL), so that the unscheduled text is not cached."""
     if not shutil.which('node'):
         print('kgfx_sched: warning: node not found, %s left unscheduled' % flat_path, file=sys.stderr)
-        return []
-    log = []
+        return [], False
+    log, done = [], True
     for r in regions:
         best = None
         for s in seeds:
@@ -113,6 +114,7 @@ def schedule(flat_path, regions, iters, seeds):
                                 '--keep-equal', '--write', cand], capture_output=True, text=True)
             if p.returncode:
                 if 'region not found' not in p.stderr:
+                    done = False
                     err = p.stderr.strip().splitlines() or ['?']
                     msg = next((l.strip() for l in err if re.match(r'\w*Error\b', l)), err[-1])     # node ends a trace with its version
                     print('kgfx_sched: warning: region %s not scheduled: %s' % (r, msg), file=sys.stderr)
@@ -129,7 +131,7 @@ def schedule(flat_path, regions, iters, seeds):
         if best:
             os.replace(best[1], flat_path)
             log.append(best[2])
-    return log
+    return log, done
 
 
 def main():
@@ -165,11 +167,15 @@ def main():
         tmp = cache + '.tmp'
         with open(tmp, 'w', encoding='utf-8', newline='\n') as f:
             f.write(text)
-        for line in schedule(tmp, regions, a.iters, seeds) if regions else []:
+        log, done = schedule(tmp, regions, a.iters, seeds) if regions else ([], True)
+        for line in log:
             print('kgfx_sched: ' + line)
         with open(tmp, encoding='utf-8') as f:
             res = f.read()
-        os.replace(tmp, cache)
+        if done:
+            os.replace(tmp, cache)
+        else:
+            os.remove(tmp)          # tried again at the next build, when node / RSPL may be there
     old = None
     if os.path.exists(a.out):
         with open(a.out, encoding='utf-8') as f:

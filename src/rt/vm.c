@@ -46,7 +46,7 @@ static u32 cunit = UNIT;
 // same table format, read by the assembly fast path after the code range check misses.
 u32 k64_vmd_base, k64_vmd_units;
 u32 *k64_vmd_table;
-#define VMD_PIECES 48
+#define VMD_PIECES 96
 #define VMD_MAX_FRAMES 1024   // 8 MiB of frames
 static k64_vm_grow_t vmd_grow;   // asked for one more piece when the pool runs out
 static u32 vmd_piece_phys[VMD_PIECES], vmd_piece_end[VMD_PIECES];   // frame index ranges
@@ -116,6 +116,8 @@ static u32 pack_xcart;
 static u8 *pack_xbuf;                     // its unit unpacked, allocated by the first such map
 static u32 *vmd_swap;
 static u8 *vmd_pin;                       // per unit: pin count (k64_vm_data_pin)
+static bool g_preloaded;                   // a preloaded set is in force
+static u8 *vmd_hot;                       // per unit: 1 = referenced (preload / came back), 2 = was in once
 static u32 vmd_owner[VMD_MAX_FRAMES];     // frame -> unit
 static u32 vmd_hand;                      // next eviction candidate (FIFO over frames)
 static u32 vmd_nfree;                     // frames given back by k64_vm_data_discard
@@ -402,14 +404,22 @@ static u32 vmd_take_free(void) {
   return NONE;
 }
 
+static u32 vmd_slab_budget;   // frames one eviction may turn into slabs before giving up
 static u32 vmd_evict(void) {
   bool nomem = false;   // the heap refused a swap blob: dirty frames are not packed again this pass
-  for (u32 tries = vmd_stats.frames; tries--;) {
+  for (u32 tries = vmd_stats.frames * 2; tries--;) {   // second turn: the preloaded set too
     u32 f = vmd_hand;
     vmd_hand = vmd_hand + 1 == vmd_stats.frames ? 0 : vmd_hand + 1;
     u32 u = vmd_owner[f];
     if (u == NONE) return f;
     if (u == SLAB || vmd_pin[u]) continue;
+    // second chance: the hand takes a referenced unit's mark and passes; it goes the next turn
+    // unless it faulted again. A mark that stayed for good left one frame for everything else,
+    // and two units outside the set evicted each other on every touch (150 ms frames).
+    if (vmd_hot[u] == 1) {
+      vmd_hot[u] = 2;
+      continue;
+    }
     if (SWAP_ROM(vmd_swap[u])) {   // clean: dropped, refetched from ROM on its next touch
       tlb_drop(k64_vmd_base + u * UNIT);
       k64_vmd_table[u] = 0;
@@ -452,6 +462,9 @@ static u32 vmd_evict(void) {
         vmd_stats.swap_bytes += n;
         vmd_stats.evicted++;
         slab_compact();   // the sparsest older slab may go back to the pool (the hand finds it)
+        // units over half a slab give no frame back: a row of them is one pack per frame (23
+        // packs, 70 ms in one reserve), so the caller that can wait takes it up next time
+        if (!--vmd_slab_budget) return NONE;
         continue;
       }
       sw = (u32)blob | (n ? 0 : SWAP_RAW);
@@ -494,7 +507,7 @@ static u32 vmd_fault0(u32 va) {
   if (vmd_nfree && (f = vmd_take_free()) != NONE) {
   } else if (vmd_stats.used < vmd_stats.frames || (vmd_grow && vmd_grow() && vmd_stats.used < vmd_stats.frames)) {
     f = vmd_stats.used++;
-  } else if (!vmd_swap || (f = vmd_evict()) == NONE) {
+  } else if (!vmd_swap || (vmd_slab_budget = ~0u, f = vmd_evict()) == NONE) {
     return 0;   // pool exhausted: fault
   }
   vmd_owner[f] = unit;
@@ -502,6 +515,8 @@ static u32 vmd_fault0(u32 va) {
   u8 *dst = (u8 *)K64_KSEG0(phys);
   u32 sw = vmd_swap ? vmd_swap[unit] : 0;
   if (SWAP_ROM(sw)) {   // ROM-backed: one PI DMA straight into the frame
+    // a clean unit that faults again is referenced, one that faults for the first time is not
+    if (g_preloaded && vmd_hot[unit] != 1) vmd_hot[unit] = vmd_hot[unit] ? 1 : 2;
     rom_fetch(phys, sw);
     // PFN | C=3 | V | G, read-only while clean; D at once for a store
     lo = ((phys >> 12) << 6) | (3u << 3) | 2u | 1u;
@@ -523,6 +538,9 @@ static u32 vmd_fault0(u32 va) {
     }
     swap_free(sw);
     vmd_stats.restored++;
+    // after a preload a unit that had to come back is preferred too: without this the units the
+    // list missed swap among themselves while listed ones that are never used stay resident
+    if (g_preloaded) vmd_hot[unit] = 1;
     if (k64_vm_restore_hook) k64_vm_restore_hook(k64_vmd_base + unit * UNIT);   // TEMP swaphist
   } else if (sw == 0 && vmd_fill && ++g_fillN)
     vmd_fill(k64_vmd_base + unit * UNIT, dst, UNIT);
@@ -674,9 +692,18 @@ bool k64_vm_add(void *mem, u32 size) {
   return true;
 }
 
+// drops the preloaded set's hold on the pools
+static void preload_release(void) {
+  g_preloaded = false;
+  if (keep)
+    for (u32 u = 0; u < k64_vm_units; u++) keep[u] = 0;
+  if (vmd_hot)
+    for (u32 u = 0; u < k64_vmd_units; u++) vmd_hot[u] = 0;
+}
 void k64_vm_remove(u32 size) {
   u32 n = size / cunit;
   if (!k64_vm_table) return;
+  preload_release();   // the phase that preloaded is over
   u32 sr = k64_status();
   k64_set_status(sr & ~1u);
   for (; n && nframes > 2; n--) {
@@ -936,6 +963,7 @@ void k64_vm_data_reserve(u32 want) {
   if (sr & 2u) return;
   k64_set_status(sr & ~1u);
   vmd_busy = true;
+  vmd_slab_budget = 2;
   u32 f = vmd_evict();
   if (f != NONE && vmd_owner[f] != NONE) {
     vmd_owner[f] = NONE;
@@ -970,13 +998,15 @@ bool k64_vm_data_swap(void) {
   if (!k64_vmd_table) return false;
   if (vmd_swap) return true;
   u32 *sw = k64_calloc(k64_vmd_units, 4);
-  u8 *pin = k64_calloc(k64_vmd_units, 1);
-  if (!sw || !pin) {
+  u8 *pin = k64_calloc(k64_vmd_units, 1), *hot = k64_calloc(k64_vmd_units, 1);
+  if (!sw || !pin || !hot) {
     k64_free(sw);
     k64_free(pin);
+    k64_free(hot);
     return false;
   }
   vmd_pin = pin;
+  vmd_hot = hot;
   vmd_swap = sw;   // last: the fault path tests vmd_swap
   return true;
 }
@@ -1279,8 +1309,20 @@ __asm__(
   "  .previous\n");
 
 void k64_vm_preload(const u16 *code, u32 ncode, const u16 *data, u32 ndata) {
+  // the whole set is marked before the first touch, so loading it does not push parts of it out
+  preload_release();
+  if (keep)
+    for (u32 i = 0, got = 0; i < ncode && got + 24 < nframes; i++)   // some frames stay replaceable
+      if (code[i] < k64_vm_units) keep[code[i]] = 1, got++;
+  if (vmd_hot)
+    for (u32 i = 0; i < ndata; i++)
+      if (data[i] < k64_vmd_units) vmd_hot[data[i]] = 1;
   for (u32 i = 0; i < ncode; i++)
     if (k64_vm_table && code[i] < k64_vm_units) (void)*(volatile u8 *)(k64_vm_base + code[i] * 4096u);
   for (u32 i = 0; i < ndata; i++)
     if (k64_vmd_table && data[i] < k64_vmd_units) (void)*(volatile u8 *)(k64_vmd_base + data[i] * UNIT);
+  if (vmd_hot)   // loading the set may have taken marks as the hand passed
+    for (u32 i = 0; i < ndata; i++)
+      if (data[i] < k64_vmd_units) vmd_hot[data[i]] = 1;
+  g_preloaded = vmd_hot != 0;
 }

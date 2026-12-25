@@ -69,18 +69,21 @@ def vm_map(t, elf):
     raw = b''
     for off in range(0, units * 4, 4096):    # mem.read replies are size-capped: read in chunks
         raw += read_mem(t, (tab & 0x1FFFFFFF) + off, min(4096, units * 4 - off))
-    m = {}
+    # k64_vm_code_4k: the table is per 4 KiB page (units counted in pages), else per 8 KiB unit
+    shift = 12 if 'k64_vm_code4k' in sym and rd32(sym['k64_vm_code4k']) else 13
+    m = {'shift': shift}
     for u in range(min(units, len(raw) // 4)):
         lo = struct.unpack('>I', raw[u * 4:u * 4 + 4])[0] & 0x00FFFFFF   # top byte: CLOCK flag
         if lo:
-            m[((lo >> 6) << 12) >> 13] = base + u * 0x2000
+            m[((lo >> 6) << 12) >> shift] = base + (u << shift)
     return m
 
 
 def virt(vm, phys):
     """The address the code at `phys` was linked at: a paged unit's, else KSEG0."""
-    v = vm.get(phys >> 13)
-    return v + (phys & 0x1FFF) if v is not None else 0x80000000 | phys
+    sh = vm.get('shift', 13)
+    v = vm.get(phys >> sh)
+    return v + (phys & ((1 << sh) - 1)) if v is not None else 0x80000000 | phys
 
 
 def main():
@@ -103,6 +106,9 @@ def main():
                     '(e.g. "\\[kglide\\] frame 33 "); the ROM runs from its own directory')
     ap.add_argument('--load', type=int, help='kestrel64 savestate slot (next to the ROM) loaded first: profile from a state '
                     'saved by a JIT run, no slow boot with the JIT off')
+    ap.add_argument('--wait-n', type=int, default=1, help='--wait-log matches needed (with --fields: warm-up end)')
+    ap.add_argument('--until', nargs=2, metavar=('SYMBOL', 'VALUE'),
+                    help='with --fields: warm up until the u32 at ELF SYMBOL reaches VALUE (e.g. a frame counter)')
     ap.add_argument('--wait-max', type=float, default=1800, help='give up --wait-log after this many seconds')
     a = ap.parse_args()
     # kestrel64 samples only what its interpreter runs, so the JIT is off unless asked for
@@ -111,14 +117,17 @@ def main():
     seen = threading.Event()
     if a.wait_log:
         rom = os.path.abspath(a.rom)
-        proc = subprocess.Popen([EXE, rom, '--port', str(a.port), '--run'], env=env, cwd=os.path.dirname(rom),
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen([EXE, rom, '--port', str(a.port)] + ([] if a.fields else ['--run']), env=env,
+                                cwd=os.path.dirname(rom), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         rx = re.compile(a.wait_log)
+        hits = [0]
 
         def reader():
             for raw in proc.stdout:
-                if not seen.is_set() and rx.search(raw.decode('latin-1')):
-                    seen.set()
+                if rx.search(raw.decode('latin-1')):
+                    hits[0] += 1
+                    if hits[0] >= a.wait_n:
+                        seen.set()
         threading.Thread(target=reader, daemon=True).start()
     else:
         proc = subprocess.Popen([EXE, a.rom, '--port', str(a.port)] + ([] if a.fields else ['--run']), env=env,
@@ -145,7 +154,16 @@ def main():
                     k = min(n, 60)
                     t.q('frame.advance', fields=k, timeout_ms=25000)
                     n -= k
-            advance(int(a.warmup * 60))
+            if a.wait_log:  # --fields + --wait-log: warm up until the log line was seen --wait-n times
+                while not seen.is_set():
+                    advance(10)
+            elif a.until:     # warm up until a guest counter (ELF symbol, u32) reaches a value
+                out = subprocess.run(['llvm-nm', '--defined-only', a.elf], capture_output=True, text=True).stdout
+                ua = next(int(p[0], 16) for p in (l.split() for l in out.splitlines()) if len(p) == 3 and p[2] == a.until[0])
+                while struct.unpack('>I', read_mem(t, ua & 0x1FFFFFFF, 4))[0] < int(a.until[1], 0):
+                    advance(10)
+            else:
+                advance(int(a.warmup * 60))
             t.q('prof.start')
             advance(a.fields)
         else:

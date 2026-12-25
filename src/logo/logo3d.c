@@ -1,542 +1,483 @@
-// kestrel64-sdk — boot logo: a stormy canyon at dusk. The Kestrel64 bird stands on a monolith
-// as the flat label silhouette; a lightning bolt lights the world up, the bird turns into the
-// textured 3D model, flies a loop through the stone arches in the rain, comes back, hovers,
-// lands in the logo pose while the clouds part, and the title rises out of the ground.
+// kestrel64-sdk — the 3D boot logo: a gold and enamel coin spins down onto a polished floor and
+// the title folds up in front of it. No assets: relief maps are computed at boot (logo_fx.c),
+// geometry is a few quads and a rim, and everything goes through kgfx.
 //
-// The 3D variant (k64_logo3d_play): ROMs opt in with k64_add_rom(... LOGO3D) or -DK64_LOGO_3D=ON;
-// the default boot logo is the 2D one (logo2d.c). crt0 runs it through k64_logo_play().
-// START, A or B skips to the fade-out. Everything the logo allocates is given back:
-// main() starts with the memory zones as k64_runtime_init() left them, the AI stopped.
-//
-// Content: src/logo/blender/kestrel.py (bird: mesh, textures, skeleton, clips) and scene.py
-// (canyon set, extruded title, 60 Hz flight + camera track), committed as src/logo/assets/.
-// The build bakes the glTFs with k64bake.py model and the track with track2bin.py, and keeps
-// them in ROM (.rom): they are DMA'd to the heap here and freed with it. Sound (rain, wind,
-// thunder) is synthesized at start, no samples in ROM.
+//   relief       CI8 texel = normal. Each frame the TLUTs hold the lighting of every normal of
+//                each object in its current pose: diffuse, highlight and a reflected studio, so
+//                bump mapping + environment mapping per pixel in one texture fetch
+//   mirror       coin and title drawn again upside down, under a translucent bump-mapped floor
+//   light        a point light orbits the coin: light pool on the floor (vertex colours), glow,
+//                star and rays
 #include <k64/k64.h>
 #include <k64/logo.h>
-#include <k64/model.h>
-#include <k64/fx/sky.h>
-#include <k64/fx/glow.h>
-#include <k64/fx/flare.h>
-#include <k64/fx/weather.h>
-#include <k64/sfx.h>
+#include "logo_fx.h"
+#include "logo2d_data.h"
 
 #define W 320
 #define H 240
-#define NEAR 0.1f
-#define FAR 160.f
-#define CS 16.f                   // models: clip space scaled up (w precision, as demo 105)
-#define UNIT 64.f                 // sky, glows, rain: model units per metre
-#define HOURS 17.2f               // dusk: sun ~16 degrees up (rotated onto the track's sun)
-#define SKIP_FADE 0.4f            // seconds
-#define ARATE 22050
-#define AFRAMES 1472              // ~67 ms per AI buffer: room for a slow frame
-#define THUNDER_S 3.2f
-#define LOOP_N 4096               // rain / wind noise loops
+#define TW 64                        // a chunk of a map: 64 x 32 CI8, a quad of 63 x 31 texels
+#define TH 32
+#define CU 8                         // coin: model units per texel
+#define CRAD 61.f                    // its radius in texels = 1 world unit
+#define CHALF 6                      // half its thickness, texels
+#define RIM 48
+#define FU 256.f                     // floor: model units per world unit
+#define FN 9
+#define TITLE_PX (1.f / 78.f)        // world size of a title texel
 
-// ---- the baked data (ROM addresses) ------------------------------------------------------------
-extern const u8 logo_bird[], logo_bird_end[], logo_set[], logo_set_end[];
-extern const u8 logo_title[], logo_title_end[], logo_track[], logo_track_end[];
+#define T_HIT 2.2f
+#ifndef T_OUT                         // a longer hold can be built with -DT_OUT= -DT_END= (video outro, docs/LOGO.md)
+#define T_OUT 5.0f
+#define T_END 5.6f
+#endif
+#define SKIP_FADE 0.3f
 
-// track2bin.py layout
-typedef struct { float p[3], q[4], e[3], a[3], fov, cf, clip, env[7]; } logo_frame_t;
-typedef struct {
-  char magic[4];
-  u32 nframes, fps, nclips;
-  char clip[8][12];
-  float sun[3], wind[3], rest[3], relief[4][3], bird_scale, clip_fps;
-  logo_frame_t f[];
-} logo_track_t;
-enum { E_FLAT, E_INFLATE, E_WORLD, E_TITLE, E_SWEEP, E_FADE, E_DUST };
-
-// ---- the storm script (seconds) ----------------------------------------------------------------
-// t: flash start; delay: thunder after the flash; k: strength (also the loudness); far: muffled
-// over: drawn over the rock (through the haze) when the shot has no sky to show it in
-typedef struct { float t, delay, k, far, side; bool over; } bolt_t;
-static const bolt_t bolts[] = {
-  { 0.80f, 0.05f, 1.00f, 0.0f,  0.70f, true  },   // close: lights the world up
-  { 3.25f, 0.90f, 0.55f, 0.8f, -0.55f, false },   // far, in the loop
-  { 5.05f, 0.35f, 0.85f, 0.2f,  0.25f, true  },   // over the arches
+static const u8 GOLD[3] = { 255, 184, 56 }, GOLD_DK[3] = { 40, 13, 5 }, ENAMEL[3] = { 64, 128, 235 },
+                ENAMEL_DK[3] = { 2, 4, 16 }, SPEC[3] = { 255, 247, 220 }, GLOW[3] = { 255, 214, 140 },
+                HALO[3] = { 34, 74, 170 }, STONE[3] = { 120, 150, 205 }, STONE_DK[3] = { 3, 4, 9 };
+static const lfx_note_t NOTES[] = {
+  { 0.10f, 73.42f, 0.10f }, { 0.55f, 587.33f, 0.05f }, { 0.85f, 440.f, 0.05f }, { 1.25f, 587.33f, 0.06f },
+  { 1.72f, 880.f, 0.07f }, { T_HIT, 146.83f, 0.20f }, { T_HIT, 587.33f, 0.17f }, { T_HIT + 0.04f, 739.99f, 0.12f },
+  { T_HIT + 0.35f, 880.f, 0.12f }, { T_HIT + 0.62f, 1174.7f, 0.11f }, { T_HIT + 0.9f, 1480.f, 0.07f },
 };
-#define NBOLT K64_ARRAY_LEN(bolts)
-#define BOLT_PTS 22
+static const s8 QC[5] = { 0, 1, 2, 3, 4 };
 
-static const u8 SIL[3] = { 244, 238, 228 };      // the label colour
-static const u8 BG[3] = { 10, 11, 16 };          // before the world: almost black
+enum { P_ENAMEL, P_GOLD, P_SPEC, P_TITLE, P_TSPEC, P_FLOOR, PASSES };
+typedef struct { u64 w[12]; } pass_t;
+typedef struct { u8 cols, rows; u64 *load; } map_t;       // load: 5 words per chunk
+enum { M_COIN, M_COIN_R, M_TITLE, M_TITLE_R, M_WORLD, MTXS };
 
-// ---- state -------------------------------------------------------------------------------------
-static k64_viewport_t vp K64_ALIGN(16), vp_u K64_ALIGN(16);
-static k64_mtxfx_t mtx_sky K64_ALIGN(16), mtx_world K64_ALIGN(16);
-static u64 veil_bg[8] K64_ALIGN(16), veil_fade[8] K64_ALIGN(16);
-static u64 list_buf[1536] K64_ALIGN(16);
-static k64_model_t bird, set, title;
-static float upm_bird, upm_set, upm_title;
-static int clip_of[8];
-static k64_sky_t sky;
-static k64_glow_t glow, glow_a;            // additive; alpha-blended (bolts over the bright sky)
-static k64_glow_batch_t glows, bolt_glows, bolt_over;   // bolts in the sky; over the rock
-static k64_flare_t flare;
-static k64_weather_t wx;
-static k64_vec3_t bolt_pt[NBOLT][BOLT_PTS];
-static bool bolt_made[NBOLT];
+typedef struct {                     // everything the RSP / RDP reads
+  k64_mtxfx_t mtx[MTXS];
+  k64_viewport_t vp;
+  u16 tlut[PASSES][256];
+  pass_t pass[PASSES];
+  k64_vtx_t face[2][15], title[10], rim[RIM * 2 + 2], floor[FN * FN], ray[36];
+  u64 setup[8], shade[4], rays[4], sprites[96], veil[8];
+  u64 list[1024];
+} K64_ALIGN(16) bufs_t;
 
-// audio
-static s16 *thunder, *rain_loop, *wind_loop;
-static u32 thunder_n;
-typedef struct { u32 pos; float vol, lp, y; bool on; } tvoice_t;
-static tvoice_t tv[NBOLT];
-static u32 rain_pos, wind_pos;
-static float rain_y, wind_y, wind_ph;
-static bool thunder_started[NBOLT];
-static u32 rng = 0x2545F491u;
-
-static float maxf(float a, float b) { return a > b ? a : b; }
-static float sat(float x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
-static float smooth(float x) { x = sat(x); return x * x * (3 - 2 * x); }
-static float lerpf(float a, float b, float t) { return a + (b - a) * t; }
-static u8 mix8(float a, float b, float t) {
-  float v = a + (b - a) * t;
-  return (u8)(v < 0 ? 0 : v > 255 ? 255 : v + 0.5f);
-}
-static u32 rgba(float r, float g, float b, float a) {
-  return (u32)mix8(0, 255, r) << 24 | (u32)mix8(0, 255, g) << 16 | (u32)mix8(0, 255, b) << 8 | mix8(0, 255, a);
-}
-static float frand(void) {                       // -1..1
-  rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
-  return (float)(s32)rng * (1.f / 2147483648.f);
-}
-#define V3(x, y, z) ((k64_vec3_t){ (x), (y), (z) })
-
-// ---- loading -----------------------------------------------------------------------------------
-static void *rom_load(const u8 *a, const u8 *b) {
-  u32 n = ((u32)(b - a) + 15) & ~15u;
-  void *p = k64_mem_alloc(K64_ZONE_HEAP, n, 16);
-  k64_pi_read(p, (u32)a, n);
-  return p;
+static u8 *coin_cov(void) {
+  u8 *c = k64_mem_alloc(K64_ZONE_HEAP, 128 * 128, 16);
+  for (u32 i = 0; i < 128 * 128; i++) c[i] = 0;
+  return c;
 }
 
-// Model units per metre: the baker scales the root so the model fills +-4096 units.
-static float model_upm(const k64_model_t *m) {
-  const float *c = m->root->m[0];
-  return k64_sqrtf(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
-}
-
-static void load_model(k64_model_t *m, float *upm, const u8 *a, const u8 *b, const k64_model_matmode_t *mode) {
-  void *blob = rom_load(a, b);
-  K64_ASSERT(k64_model_load(m, blob));
-  k64_model_set_matmode(m, mode);
-  k64_model_pose(m, 0.f);                        // bind pose (the bird is posed per frame)
-  *upm = model_upm(m);
-}
-
-// ---- sound -------------------------------------------------------------------------------------
-// Thunder: a sharp crack (white noise, 40 ms decay) over a rumble (brown noise through two
-// low-pass poles) shaped by a few swells of random size, the way the sound of a long bolt
-// arrives from its parts at different distances.
-static void synth_thunder(void) {
-  thunder_n = (u32)(ARATE * THUNDER_S);
-  thunder = k64_mem_alloc(K64_ZONE_HEAP, (thunder_n + 1) * 2, 16);
-  enum { NSW = 6 };
-  float sw_t[NSW], sw_a[NSW], sw_d[NSW], sw_e[NSW] = { 0 };
-  for (int k = 0; k < NSW; k++) {
-    sw_t[k] = k == 0 ? 0.02f : 0.1f + 0.35f * k + 0.12f * frand();
-    sw_a[k] = k == 0 ? 1.f : 0.75f - 0.1f * k + 0.2f * frand();
-    // per-sample decay: e-folding over 0.25..0.6 s
-    float tau = (0.42f + 0.17f * frand()) * ARATE;
-    sw_d[k] = 1.f - 1.f / tau;
-  }
-  float crack = 1.f, cd = 1.f - 1.f / (0.04f * ARATE);
-  float br = 0, l1 = 0, l2 = 0, hp = 0, prev = 0;
-  float tail = 1.f;
-  for (u32 i = 0; i < thunder_n; i++) {
-    float t = (float)i / ARATE, wn = frand();
-    br = br * 0.996f + wn * 0.08f;               // brown-ish
-    l1 += (br - l1) * 0.12f;
-    l2 += (l1 - l2) * 0.12f;
-    float env = 0;
-    for (int k = 0; k < NSW; k++) {
-      if (t >= sw_t[k]) {
-        float att = (t - sw_t[k]) / 0.07f;
-        sw_e[k] = att < 1 ? sw_a[k] * att : sw_e[k] * sw_d[k];
-        env += sw_e[k];
-      }
+// Cuts a map into chunks that share their edge texels, each contiguous in memory, with its load.
+static map_t cut(const lfx_map_t *m, u8 cols, u8 rows, int step_t) {
+  map_t o = { cols, rows, k64_mem_alloc(K64_ZONE_HEAP, cols * rows * 5u * 8, 16) };
+  u8 *px = k64_mem_alloc(K64_ZONE_TEX, cols * rows * (u32)(TW * TH), 16), *q = px;
+  u64 *l = o.load;
+  for (int j = 0; j < rows; j++)
+    for (int i = 0; i < cols; i++) {
+      int s0 = i * (TW - 1), t0 = j * step_t;
+      *l++ = k64_rdpc_sync_load();
+      *l++ = k64_rdpc_tex_image(K64_FMT_CI, K64_SIZ_8, TW, K64_PHYS(q));
+      *l++ = k64_rdpc_load_tile(7, 0, 0, (TW - 1) << 2, (TH - 1) << 2);
+      *l++ = k64_rdpc_sync_tile();
+      *l++ = k64_rdpc_tile_size(0, (u32)s0 << 2, (u32)t0 << 2, (u32)(s0 + TW - 1) << 2, (u32)(t0 + TH - 1) << 2);
+      for (int t = 0; t < TH; t++)
+        for (int s = 0; s < TW; s++) {
+          int x = s0 + s, y = t0 + t;
+          *q++ = x < m->w && y < m->h ? m->px[y * m->w + x] : LFX_NONE;
+        }
     }
-    // crack: high-passed noise
-    hp = wn - prev; prev = wn;
-    float s = hp * crack * 0.55f + l2 * env * 3.2f;
-    crack *= cd;
-    if (t > THUNDER_S - 0.4f) tail = sat((THUNDER_S - t) / 0.4f);
-    s *= tail;
-    float v = s * 22000.f;
-    thunder[i] = (s16)(v > 32767 ? 32767 : v < -32767 ? -32767 : v);
-  }
-  thunder[thunder_n] = 0;
+  k64_dcache_writeback(px, cols * rows * (u32)(TW * TH));
+  k64_dcache_writeback(o.load, cols * rows * 5u * 8);
+  return o;
 }
 
-static void synth_loops(void) {
-  rain_loop = k64_mem_alloc(K64_ZONE_HEAP, (LOOP_N + 1) * 2, 16);
-  wind_loop = k64_mem_alloc(K64_ZONE_HEAP, (LOOP_N + 1) * 2, 16);
-  k64_sfx_noise(rain_loop, LOOP_N, 0.75f, 7000, 0x51u);
-  k64_sfx_noise(wind_loop, LOOP_N, 0.10f, 14000, 0x77u);
+static lfx_map_t new_map(int w, int h) {
+  lfx_map_t m = { k64_mem_alloc(K64_ZONE_HEAP, (u32)(w * h), 16), (s16)w, (s16)h };
+  for (int i = 0; i < w * h; i++) m.px[i] = LFX_NONE;
+  return m;
 }
 
-// Fills every AI buffer that has room. rain / wind / master: 0..1.
-static void audio_fill(float rain, float wind, float master) {
-  s16 *b;
-  while ((b = k64_audio_next())) {
-    for (u32 k = 0; k < AFRAMES; k++) {
-      float r = rain_loop[rain_pos] * rain * 0.6f;
-      if (++rain_pos == LOOP_N) rain_pos = 0;
-      rain_y += (r - rain_y) * 0.5f;
-      // wind: slow gusts
-      wind_ph += 1.f / ARATE;
-      float g = 0.55f + 0.45f * k64_sinf(wind_ph * 1.7f) * k64_sinf(wind_ph * 0.63f + 1.f);
-      float wv = wind_loop[wind_pos] * wind * g;
-      if (++wind_pos == LOOP_N) wind_pos = 0;
-      wind_y += (wv - wind_y) * 0.2f;
-      float l = rain_y + wind_y * 0.8f, rr = rain_y * 0.8f + wind_y;
-      for (u32 v = 0; v < NBOLT; v++) {
-        tvoice_t *t = &tv[v];
-        if (!t->on) continue;
-        float x = thunder[t->pos] * t->vol;
-        t->y += (x - t->y) * t->lp;                // distance muffles
-        l += t->y; rr += t->y;
-        if (++t->pos >= thunder_n) t->on = false;
-      }
-      l *= master; rr *= master;
-      b[2 * k] = (s16)(l > 32767 ? 32767 : l < -32767 ? -32767 : l);
-      b[2 * k + 1] = (s16)(rr > 32767 ? 32767 : rr < -32767 ? -32767 : rr);
+// Vertices of a cols x rows chunk map: texel centre (cx, cy) at the origin.
+static void grid(k64_vtx_t *v, int cols, int rows, float cx, float cy, int unit, int z, int flip) {
+  for (int j = 0; j <= rows; j++)
+    for (int i = 0; i <= cols; i++) {
+      int s = i * (TW - 1), t = j * (TH - 1);
+      *v++ = (k64_vtx_t){ (s16)((s + 0.5f - cx) * (float)(unit * flip)), (s16)((cy - t - 0.5f) * unit), (s16)z, 0,
+                          255, 255, 255, 255, (s16)(s * 32), (s16)(t * 32) };
     }
-    k64_dcache_writeback(b, AFRAMES * 4);
-    k64_audio_submit(b);
+}
+
+// Enamel: sun rays in shallow relief inside the rim. Gold: rim, beads and the emblem.
+static void make_coin(map_t *enamel, map_t *gold_f, map_t *gold_b) {
+  const float cx = 63.5f, cy = 62.5f;
+  lfx_map_t m = new_map(128, 128);
+  for (int y = 0; y < 126; y++)
+    for (int x = 0; x < 128; x++) {
+      float dx = x + 0.5f - cx, dy = y + 0.5f - cy, r = k64_sqrtf(dx * dx + dy * dy) + 0.01f;
+      if (r > CRAD - 1.f) continue;
+      float a = k64_atan2f(dy, dx) * (16.f / K64_PI) + 32.f, f = (a - (int)a - 0.5f) * 1.3f;
+      if (r < 14.f) f *= r / 14.f;
+      float ring = r > 44.f && r < 47.f ? (r < 45.5f ? 0.8f : -0.8f) : 0.f;
+      dx /= r; dy /= r;
+      m.px[y * 128 + x] = lfx_normal(dx * ring - dy * f, dy * ring + dx * f, (u32)x, (u32)y);
+    }
+  *enamel = cut(&m, 2, 4, TH - 1);
+  for (u32 side = 0; side < 2; side++) {
+    u8 *c = coin_cov();
+    if (side == 0) lfx_bird(c, 128, 128, cx - 39.f, cy - 39.f, 78.f);
+    else {
+      lfx_glyph(c, 128, cx - 44.f, cy - 27.f, 2.6f, 1);    // 6
+      lfx_glyph(c, 128, cx + 1.f, cy - 27.f, 2.6f, 0);     // 4
+    }
+    lfx_ring(c, 128, 128, cx, cy, 53.5f, CRAD);
+    for (u32 k = 0; k < 40; k++) {
+      float a = k * (K64_PI / 20.f);
+      int bx = (int)(cx + 49.5f * k64_cosf(a)), by = (int)(cy + 49.5f * k64_sinf(a));
+      for (int j = -2; j <= 2; j++)
+        for (int i = -2; i <= 2; i++) {
+          float ddx = bx + i + 0.5f - (cx + 49.5f * k64_cosf(a)), ddy = by + j + 0.5f - (cy + 49.5f * k64_sinf(a));
+          float v = lfx_sat(2.1f - k64_sqrtf(ddx * ddx + ddy * ddy)) * 16.f;
+          u8 *o = &c[(by + j) * 128 + bx + i];
+          if (v > *o) *o = (u8)v;
+        }
+    }
+    for (int i = 0; i < 128 * 128; i++) m.px[i] = LFX_NONE;
+    lfx_emboss(&m, c, 0, 128, 7.f, 0.8f);
+    *(side ? gold_b : gold_f) = cut(&m, 2, 4, TH - 1);
   }
 }
 
-// ---- lightning ---------------------------------------------------------------------------------
-// Brightness of bolt i at time t: a double flicker, then a fading glow.
-static float flash_of(const bolt_t *b, float t) {
-  float d = t - b->t;
-  if (d < 0) return 0;
-  float f = d < 0.06f ? 1.f : d < 0.13f ? 0.2f : d < 0.21f ? 0.9f : 0.9f * (1 - (d - 0.21f) / 0.4f);
-  return f < 0 ? 0 : f * b->k;
+// Polished slabs, 32 texels each: bevelled joints, faint waves.
+static u8 *make_floor(void) {
+  u8 *px = k64_mem_alloc(K64_ZONE_TEX, TW * TH, 16);
+  for (int y = 0; y < TH; y++)
+    for (int x = 0; x < TW; x++) {
+      int u = x & 31, v = y & 31;
+      float gx = u == 0 ? 0.8f : u == 31 ? -0.8f : 0.05f * k64_sinf(x * (K64_PI / 16.f) + 2.f * k64_sinf(y * (K64_PI / 16.f)));
+      float gy = v == 0 ? 0.8f : v == 31 ? -0.8f : 0.05f * k64_sinf(y * (K64_PI / 8.f) + k64_sinf(x * (K64_PI / 16.f)));
+      px[y * TW + x] = lfx_normal(gx, gy, (u32)x, (u32)y);
+    }
+  k64_dcache_writeback(px, TW * TH);
+  return px;
 }
 
-// The bolt's path: a jagged line from the clouds down past the rim of the canyon, in the
-// strip of sky the camera sees when it strikes (top of the screen down to below the cliff
-// tops: it is drawn right after the sky, so the rock painted later covers its lower part).
-static void make_bolt(u32 i, k64_vec3_t eye, k64_vec3_t at, float fov) {
-  k64_vec3_t f = k64_vec3_normalize(V3(at.x - eye.x, at.y - eye.y, at.z - eye.z));
-  k64_vec3_t s = k64_vec3_normalize(V3(-f.z, 0, f.x));
-  k64_vec3_t u = V3(s.y * f.z - s.z * f.y, s.z * f.x - s.x * f.z, s.x * f.y - s.y * f.x);
-  if (u.y < 0) u = V3(-u.x, -u.y, -u.z);
-  float d = 60.f + 20.f * bolts[i].far, ty = k64_sinf(fov * 0.5f) / k64_cosf(fov * 0.5f) * d, tx = ty * W / H;
-  float x = 0, z = 0;
-  for (u32 k = 0; k < BOLT_PTS; k++) {
-    float v = 1.15f - 1.6f * (float)k / (BOLT_PTS - 1);     // screen height: above the top down to -0.45
-    float h = bolts[i].side * tx * 0.8f;
-    bolt_pt[i][k] = V3(eye.x + f.x * d + s.x * (h + x) + u.x * v * ty, eye.y + f.y * d + u.y * v * ty,
-                       eye.z + f.z * d + s.z * (h + x) + u.z * v * ty + z);
-    x = x * 0.7f + 5.f * frand(); z += 2.f * frand();    // zig-zag about the strike line
-  }
-  bolt_made[i] = true;
+#define OM2 (K64_OM_CYCLE_2 | K64_OM_PERSP_TEX | K64_OM_BILERP0 | K64_OM_BILERP1 | K64_OM_RGB_DITHER(1) \
+             | K64_OM_ALPHA_DITHER(3) | K64_OM_FORCE_BLEND | K64_OM_IMAGE_READ \
+             | K64_OM_BLEND(K64_BL_IN, K64_BL_A_ZERO, K64_BL_IN, K64_BL_B_ONE, K64_BL_IN, K64_BL_A_IN, K64_BL_MEM, K64_BL_B_1MA))
+// tone = relief x vertex; colour = ENV + (PRIM - ENV) * tone; alpha = coverage or vertex
+#define CC_RELIEF(ad) K64_CC(CC_TEX0, CC_ZERO, CC_SHADE, CC_D_ZERO, CA_ZERO, CA_ZERO, CA_ZERO, ad, \
+                             CC_PRIM, CC_ENV, CC_COMB, CC_ENV, CA_ZERO, CA_ZERO, CA_ZERO, CA_COMB)
+
+static void set_pass(bufs_t *b, u32 i, const u8 hi[3], const u8 lo[3], bool shade_alpha) {
+  u64 *p = b->pass[i].w;
+  *p++ = k64_rdpc_sync_pipe();
+  *p++ = k64_rdpc_sync_tile();
+  *p++ = k64_rdpc_sync_load();
+  *p++ = k64_rdpc_tex_image(K64_FMT_RGBA, K64_SIZ_16, 1, K64_PHYS(b->tlut[i]));
+  *p++ = k64_rdpc_set_tile(0, 0, 0, 0x100, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+  *p++ = k64_rdpc_load_tlut(6, 0, 255);
+  *p++ = k64_rdpc_sync_tile();
+  *p++ = k64_rdpc_other_modes(OM2 | K64_OM_TLUT | K64_OM_TLUT_IA | K64_OM_SAMPLE_BILINEAR);
+  *p++ = shade_alpha ? k64_rdpc_combine(CC_RELIEF(CA_SHADE)) : k64_rdpc_combine(CC_RELIEF(CA_TEX0));
+  *p++ = k64_rdpc_prim_color(lfx_rgba(hi, 1.f, 1.f), 0, 0);
+  *p++ = k64_rdpc_env_color(lfx_rgba(lo, 1.f, 1.f));
+  *p = k64_rdpc_sync_pipe();
 }
 
-// ---- matrices ----------------------------------------------------------------------------------
-// out = vp x T(p) x Ry x S(sc), the rotation given by cos / sin.
-static void place(k64_mat4_t *out, const k64_mat4_t *viewproj, k64_vec3_t p, float c, float s, float sc) {
-  k64_mat4_t w;
-  k64_mat4_identity(&w);
-  w.m[0][0] = c * sc; w.m[0][2] = -s * sc;
-  w.m[1][1] = sc;
-  w.m[2][0] = s * sc; w.m[2][2] = c * sc;
-  w.m[3][0] = p.x; w.m[3][1] = p.y; w.m[3][2] = p.z;
-  k64_mat4_mul(out, viewproj, &w);
+// One pass over a chunk map whose vertices are in slots 0..
+static void draw_map(k64_kgfx_list_t *l, const pass_t *ps, const map_t *m) {
+  k64_kgfx_rdp8(l, ps, sizeof *ps);
+  u32 row = m->cols + 1u;
+  for (u32 j = 0; j < m->rows; j++)
+    for (u32 i = 0; i < m->cols; i++) {
+      u32 a = j * row + (u32)QC[i];
+      k64_kgfx_rdp8(l, m->load + (j * m->cols + i) * 5, 40);
+      k64_kgfx_tri2(l, a, a + row, a + row + 1, a, a + row + 1, a + 1);
+    }
 }
 
-static void scale_all(k64_mat4_t *m, float k) {
-  for (int c = 0; c < 4; c++)
-    for (int r = 0; r < 4; r++) m->m[c][r] *= k;
+static k64_vec3_t col(const k64_mat4_t *m, u32 c, float s) {
+  return k64_vec3_normalize((k64_vec3_t){ m->m[c][0] * s, m->m[c][1] * s, m->m[c][2] * s });
 }
 
-// world = T(p) R(q) S(s) S(1 / upm)
-static void model_world(k64_mat4_t *out, k64_vec3_t p, k64_quat_t q, k64_vec3_t s, float upm) {
-  k64_mat4_from_trs(out, p, q, V3(s.x / upm, s.y / upm, s.z / upm));
+static void finish(const k64_surface_t *fb) {
+  u32 st = k64_kgfx_wait();
+  if (st) k64_debugf("[logo3d] kgfx status %x\n", (unsigned)st);
+  k64_rdp_wait_idle();
+  k64_rdp_forget();
+  k64_display_show(fb);
 }
 
-// Full-screen rectangle in PRIM colour, alpha-blended, no depth; then PRIM back to `restore`
-// (the bird's silhouette colour).
-static void veil_cmds(u64 *o, u32 c, u32 restore) {
-  o[0] = k64_rdpc_sync_pipe();
-  o[1] = k64_rdpc_other_modes(K64_OM_1C_XLU);
-  o[2] = k64_rdpc_combine(K64_CC_PRIM);
-  o[3] = k64_rdpc_prim_color(c, 0, 0);
-  o[4] = k64_rdpc_fill_rect(0, 0, W * 4, H * 4);
-  o[5] = k64_rdpc_sync_pipe();
-  o[6] = k64_rdpc_prim_color(restore, 0, 0);
-  o[7] = k64_rdpc_sync_pipe();
-}
-
-// ---- play --------------------------------------------------------------------------------------
 void k64_logo3d_play(void) {
   k64_display_init(&(k64_display_cfg_t){ .width = W, .height = H, .bpp = K64_BPP16, .buffers = 2,
                                          .dither_filter = true });
   k64_rdp_init();
-  u16 *zbuf = k64_mem_alloc(K64_ZONE_Z, W * H * 2, 64);
-  k64_viewport_set(&vp, W, H);
-  k64_viewport_wnorm(&vp, NEAR, FAR);
-  k64_viewport_set(&vp_u, W, H);
-  k64_viewport_wnorm(&vp_u, NEAR * CS, FAR * CS);
-  k64_dcache_writeback(&vp, sizeof vp);
-  k64_dcache_writeback(&vp_u, sizeof vp_u);
-
-  // models: the set and title fogged; the bird 2-cycle, cycle 1 mixes in the label silhouette
-  // (PRIM colour) by PRIM alpha
-  k64_model_matmode_t fogm, birdm;
-  k64_model_matmode_default(&fogm);
-  fogm.om = K64_OM_1C_FOG_SHADE | K64_OM_ZBUF | K64_OM_PERSP_TEX | K64_OM_SAMPLE_BILINEAR;
-  fogm.cc_tex = K64_CC_FOG_TEX_SHADE;
-  fogm.cc_flat = K64_CC_FOG_SHADE;
-  k64_model_matmode_default(&birdm);
-  birdm.om = K64_OM_BASE | K64_OM_CYCLE_2 |
-             K64_OM_BLEND(K64_BL_IN, K64_BL_A_IN, K64_BL_IN, K64_BL_B_1MA, K64_BL_IN, K64_BL_A_IN, K64_BL_IN, K64_BL_B_1MA) |
-             K64_OM_ZBUF | K64_OM_PERSP_TEX | K64_OM_SAMPLE_BILINEAR;
-  birdm.cc_tex = K64_CC(CC_TEX0, CC_ZERO, CC_SHADE, CC_D_ZERO, CA_ZERO, CA_ZERO, CA_ZERO, CA_ONE,
-                        CC_PRIM, CC_COMB, CC_PRIM_A, CC_COMB, CA_ZERO, CA_ZERO, CA_ZERO, CA_ONE);
-  birdm.cc_flat = K64_CC(CC_ZERO, CC_ZERO, CC_C_ZERO, CC_SHADE, CA_ZERO, CA_ZERO, CA_ZERO, CA_ONE,
-                         CC_PRIM, CC_COMB, CC_PRIM_A, CC_COMB, CA_ZERO, CA_ZERO, CA_ZERO, CA_ONE);
-  load_model(&set, &upm_set, logo_set, logo_set_end, &fogm);
-  load_model(&title, &upm_title, logo_title, logo_title_end, &fogm);
-  load_model(&bird, &upm_bird, logo_bird, logo_bird_end, &birdm);
-  const logo_track_t *tr = rom_load(logo_track, logo_track_end);
-  for (u32 k = 0; k < 8; k++) {
-    int c = k < tr->nclips ? k64_model_clip_find(&bird, tr->clip[k]) : -1;
-    clip_of[k] = c < 0 ? 0 : c;
+  lfx_audio_start(NOTES, K64_ARRAY_LEN(NOTES), 0.f, T_HIT + 0.1f);
+  u32 t_make = k64_count();
+  u8 *glow = k64_mem_alloc(K64_ZONE_TEX, 2048, 16);
+  lfx_glow(glow, glow + 1024);
+  k64_dcache_writeback(glow, 2048);
+  map_t enamel, gold[2], title;
+  make_coin(&enamel, &gold[0], &gold[1]);
+  {
+    lfx_map_t m = new_map(256, 32);
+    u8 *c = k64_mem_alloc(K64_ZONE_HEAP, 256 * 32, 16);
+    for (u32 i = 0; i < 256 * 32; i++) c[i] = 0;
+    lfx_title(c, 256, (253 - LOGO2D_TITLE_W) / 2, 5);
+    lfx_emboss(&m, c, 0, 32, 3.f, 1.f);
+    title = cut(&m, 4, 1, TH - 1);
   }
-  k64_printf("[logo] %u frames, upm bird %d set %d title %d, %u clips\n", tr->nframes, (int)upm_bird,
-             (int)upm_set, (int)upm_title, k64_model_clip_count(&bird));
+  u8 *slab = make_floor();
 
-  k64_sky_init(&sky, UNIT, 100.f, 60);
-  k64_glow_init(&glow, UNIT);
-  glow_a = glow;
-  k64_glow_set_alpha(&glow_a, true);
-  k64_glow_batch_init(&glows, 32);
-  k64_glow_batch_init(&bolt_glows, NBOLT * (BOLT_PTS * 5 + 1));
-  k64_glow_batch_init(&bolt_over, NBOLT * (BOLT_PTS * 5 + 1));
-  k64_weather_init(&wx, UNIT, 500, 0xC0FFEEu);
-  k64_weather_set(&wx, K64_WX_STORM, true);
-  // the sky's sun turned onto the track's (the direction the set was lit with in Blender)
-  k64_sky_update(&sky, HOURS, &wx.cur);
-  float hs = k64_sqrtf(sky.sun.x * sky.sun.x + sky.sun.z * sky.sun.z);
-  float ht = k64_sqrtf(tr->sun[0] * tr->sun[0] + tr->sun[2] * tr->sun[2]);
-  float sx = sky.sun.x / hs, sz = sky.sun.z / hs, tx = tr->sun[0] / ht, tz = tr->sun[2] / ht;
-  const float yc = sx * tx + sz * tz, ys = sz * tx - sx * tz;
-#define ROT(d) V3(yc * (d).x + ys * (d).z, (d).y, -ys * (d).x + yc * (d).z)
+  static const float fx[FN] = { -8, -4, -2, -0.9f, 0, 0.9f, 2, 4, 8 }, fz[FN] = { 3.4f, 2.2f, 1.4f, 0.7f, 0, -1, -2.5f, -5, -11 };
+  // the floor: a wrapping tile over the chunk area, loaded when its turn comes
+  u64 *fl = k64_mem_alloc(K64_ZONE_HEAP, 64, 16);
+  fl[0] = k64_rdpc_sync_load();
+  fl[1] = k64_rdpc_tex_image(K64_FMT_CI, K64_SIZ_8, TW, K64_PHYS(slab));
+  fl[2] = k64_rdpc_load_tile(7, 0, 0, (TW - 1) << 2, (TH - 1) << 2);
+  fl[3] = k64_rdpc_sync_tile();
+  fl[4] = k64_rdpc_set_tile(K64_FMT_CI, K64_SIZ_8, TW / 8, 0, 0, 0, 0, 0, 5, 0, 0, 0, 6, 0);
+  fl[5] = k64_rdpc_tile_size(0, 0, 0, (TW - 1) << 2, (TH - 1) << 2);
+  k64_dcache_writeback(fl, 64);
+  bufs_t *bufs = k64_mem_alloc(K64_ZONE_HEAP, 2 * sizeof *bufs, 16);     // one drawn, one being written
+  for (bufs_t *b = bufs; b < bufs + 2; b++) {
+    k64_viewport_set(&b->vp, W, H);
+    k64_viewport_wnorm(&b->vp, 0.3f, 30.f);
+    grid(b->face[0], 2, 4, 63.5f, 62.5f, CU, CHALF * CU, 1);
+    grid(b->face[1], 2, 4, 63.5f, 62.5f, CU, -CHALF * CU, -1);
+    grid(b->title, 4, 1, 127.f, 27.f, CU, 0, 1);
+    for (u32 j = 0; j < FN; j++)
+      for (u32 i = 0; i < FN; i++)
+        b->floor[j * FN + i] = (k64_vtx_t){ (s16)(fx[i] * FU), 0, (s16)(fz[j] * FU), 0, 0, 0, 0, 0,
+                                            (s16)(fx[i] * 1024.f), (s16)(fz[j] * 1024.f) };
+    set_pass(b, P_ENAMEL, ENAMEL, ENAMEL_DK, false);
+    set_pass(b, P_GOLD, GOLD, GOLD_DK, false);
+    set_pass(b, P_SPEC, SPEC, SPEC, false);
+    set_pass(b, P_TITLE, GOLD, GOLD_DK, false);
+    set_pass(b, P_TSPEC, SPEC, SPEC, false);
+    set_pass(b, P_FLOOR, STONE, STONE_DK, true);
+    b->setup[0] = k64_rdpc_sync_pipe();
+    b->setup[1] = k64_rdpc_sync_tile();
+    b->setup[2] = k64_rdpc_set_tile(K64_FMT_CI, K64_SIZ_8, TW / 8, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    b->setup[3] = k64_rdpc_set_tile(K64_FMT_CI, K64_SIZ_8, TW / 8, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0);
+    b->shade[0] = k64_rdpc_sync_pipe();
+    b->shade[1] = k64_rdpc_other_modes(OM2);
+    b->shade[2] = k64_rdpc_combine(K64_CC_2C_SHADE);
+    b->rays[0] = k64_rdpc_sync_pipe();
+    b->rays[1] = k64_rdpc_other_modes(K64_OM_1C_XLU | K64_OM_RGB_DITHER(1));
+    b->rays[2] = k64_rdpc_combine(K64_CC_SHADE);
+    b->veil[0] = k64_rdpc_sync_pipe();
+    b->veil[1] = k64_rdpc_other_modes(K64_OM_1C_XLU);
+    b->veil[2] = k64_rdpc_combine(K64_CC_PRIM);
+    b->veil[4] = k64_rdpc_fill_rect(0, 0, W << 2, H << 2);
+  }
+  k64_debugf("[logo3d] made in %u us\n", (unsigned)K64_US(k64_count() - t_make));
 
-  synth_thunder();
-  synth_loops();
-  k64_audio_init(ARATE, AFRAMES);
-
-  // the animation runs on the count clock: frame = seconds x 60
-  u32 start = k64_count(), prev = start;
-  float skip_at = -1;
-  k64_mat4_t viewproj;
-  bool have_prev = false;
+  k64_mat4_t proj, view, vpm, m, r, tr;
+  k64_mat4_perspective(&proj, 40.f * K64_PI / 180.f, (float)W / H, 0.3f, 30.f);
+  u32 start = k64_count(), frames = 0, cpu = 0;
+  const k64_surface_t *shown = NULL;
+  float skip_at = -1.f;
   for (;;) {
     u32 now = k64_count();
-    float t = (float)(u32)(now - start) / K64_COUNT_HZ, dt = (float)(u32)(now - prev) / K64_COUNT_HZ;
-    prev = now;
-    u32 f = (u32)(t * tr->fps);
-    if (f >= tr->nframes) break;
-    const logo_frame_t *fr = &tr->f[f];
-    float fade = fr->env[E_FADE];
-    if (skip_at >= 0) {
-      float k = 1 - (t - skip_at) / SKIP_FADE;
-      if (k <= 0) break;
+    bufs_t *b = &bufs[frames & 1];
+    float t = (float)(u32)(now - start) / K64_COUNT_HZ;
+    if (t >= T_END) break;
+    float fade = (1.f - lfx_smooth((t - T_OUT) / (T_END - T_OUT))) * lfx_smooth(t / 0.5f);
+    if (skip_at >= 0.f) {
+      float k = 1.f - (t - skip_at) / SKIP_FADE;
+      if (k <= 0.f) break;
       if (k < fade) fade = k;
     }
-    float world = fr->env[E_WORLD];
     k64_pad_poll_start();
+    lfx_audio(fade);
 
-    // ---- storm: clouds part after the landing, the rain stops
-    float clear = smooth((t - 7.0f) / 1.4f);
-    float flash = 0;
-    for (u32 i = 0; i < NBOLT; i++) flash = maxf(flash, flash_of(&bolts[i], t));
-    k64_vec3_t eye = V3(fr->e[0], fr->e[1], fr->e[2]), at = V3(fr->a[0], fr->a[1], fr->a[2]);
-    for (u32 i = 0; i < NBOLT; i++) {
-      if (!bolt_made[i] && t >= bolts[i].t) make_bolt(i, eye, at, fr->fov * (K64_PI / 180.f));
-      if (!thunder_started[i] && t >= bolts[i].t + bolts[i].delay) {
-        thunder_started[i] = true;
-        tv[i] = (tvoice_t){ 0, bolts[i].k, 0.9f - 0.75f * bolts[i].far, 0, true };
+    // camera: close and low beside the spinning coin, then back to the front
+    float e = lfx_smooth(t / (T_HIT + 0.3f)), hit = t - T_HIT;
+    float flash = hit > 0.f ? lfx_sat(1.f - hit / 0.6f) : 0.f;
+    flash *= flash;
+    k64_vec3_t eye = { -1.7f * (1.f - e), 0.55f + 0.8f * e, 2.7f + 2.5f * e };
+    k64_mat4_lookat(&view, eye, (k64_vec3_t){ 0.f, 1.2f - 0.35f * e, 0.f }, (k64_vec3_t){ 0, 1, 0 });
+    k64_mat4_mul(&vpm, &proj, &view);
+
+    // coin: spins down to a sway
+    float u = 1.f - lfx_sat(t / T_HIT), spin = -15.7f * u * u * (0.4f + 0.6f * u);
+    if (hit > 0.f) spin = 0.42f * k64_sinf(hit * 1.9f) * lfx_sat(hit * 2.f);
+    k64_vec3_t cp = { 0.f, 1.36f + 0.03f * k64_sinf(t * 2.f), 0.f };
+    k64_mat4_t coin, fold;
+    k64_mat4_rotate_y(&r, spin);
+    k64_mat4_rotate_x(&m, -0.05f - 0.25f * u);
+    k64_mat4_mul(&r, &r, &m);
+    k64_mat4_translate(&tr, cp.x, cp.y, cp.z);
+    k64_mat4_mul(&coin, &tr, &r);
+    k64_vec3_t cz = { coin.m[2][0], coin.m[2][1], coin.m[2][2] };
+    u32 back = k64_vec3_dot(cz, k64_vec3_sub(eye, cp)) < 0.f;
+    // title: folds up from the floor
+    float up = lfx_sat((hit + 0.1f) / 0.75f), over = 1.f - (1.f - up) * (1.f - up) * (1.f - 2.2f * up);
+    k64_mat4_rotate_x(&r, -(1.f - over) * 0.5f * K64_PI);
+    k64_mat4_translate(&tr, 0.f, 0.01f, 1.1f);
+    k64_mat4_mul(&fold, &tr, &r);
+
+    // matrices: object, and the same mirrored in the floor
+    k64_mat4_t mirror, sc;
+    k64_mat4_scale(&mirror, 1.f, -1.f, 1.f);
+    k64_mat4_scale(&sc, 1.f / (CRAD * CU), 1.f / (CRAD * CU), 1.f / (CRAD * CU));
+    k64_mat4_mul(&m, &coin, &sc);
+    for (u32 k = 0; k < 4; k++) {
+      if (k == 2) {
+        k64_mat4_scale(&sc, TITLE_PX / CU, TITLE_PX / CU, TITLE_PX / CU);
+        k64_mat4_mul(&m, &fold, &sc);
+      }
+      if (k & 1) k64_mat4_mul(&m, &mirror, &m);
+      k64_mat4_mul(&r, &vpm, &m);
+      k64_mtx_to_fixed(&b->mtx[k], &r);
+    }
+    k64_mat4_scale(&sc, 1.f / FU, 1.f / FU, 1.f / FU);
+    k64_mat4_mul(&r, &vpm, &sc);
+    k64_mtx_to_fixed(&b->mtx[M_WORLD], &r);
+
+    // the light, and the palettes of every object in its pose
+    float la = 0.7f - 1.75f * t;
+    k64_vec3_t lp = { 1.75f * k64_sinf(la), 1.75f + 0.45f * k64_sinf(t * 1.6f), 1.75f * k64_cosf(la) };
+    k64_vec3_t key = { -0.35f, 0.6f, 0.75f };                  // a dim fixed light keeps the shapes readable
+    k64_vec3_t lc = k64_vec3_normalize(k64_vec3_sub(lp, cp));
+    lc = k64_vec3_normalize((k64_vec3_t){ lc.x + key.x * 0.7f, lc.y + key.y * 0.7f, lc.z + key.z * 0.7f });
+    lc = k64_mat4_mul_dir(&view, lc);
+    k64_mat4_t cv, tv;
+    k64_mat4_mul(&cv, &view, &coin);
+    k64_mat4_mul(&tv, &view, &fold);
+    float side = back ? -1.f : 1.f;
+    lfx_light_t lt = { { col(&cv, 0, side), col(&cv, 1, -1.f), col(&cv, 2, side) }, lc, 0.03f, 0.5f, 0.55f, 0.f, 4 };
+    lfx_light(b->tlut[P_ENAMEL], NULL, &lt);
+    lt.amb = 0.02f + 0.3f * flash; lt.dif = 0.55f; lt.env = 0.85f; lt.spec = 1.f;
+    lfx_light(b->tlut[P_GOLD], b->tlut[P_SPEC], &lt);
+    for (u32 k = 0; k <= RIM; k++) {                           // reeded rim: normals lean left / right
+      float a = k * (2.f * K64_PI / RIM), n = a + ((k & 1) ? 0.6f : -0.6f), sp;
+      k64_vec3_t cx = col(&cv, 0, 1.f), cy = col(&cv, 1, 1.f);
+      float c = k64_cosf(n), s = k64_sinf(n);
+      float v = lfx_sat(lfx_tone(&lt, (k64_vec3_t){ cx.x * c + cy.x * s, cx.y * c + cy.y * s, cx.z * c + cy.z * s }, &sp));
+      u8 rgb[3];
+      for (u32 q = 0; q < 3; q++) {
+        float g = GOLD_DK[q] + (GOLD[q] - GOLD_DK[q]) * v;
+        rgb[q] = (u8)(g + (SPEC[q] - g) * lfx_sat(sp));
+      }
+      s16 x = (s16)((CRAD - 0.7f) * CU * k64_cosf(a)), y = (s16)((CRAD - 0.7f) * CU * k64_sinf(a));
+      b->rim[2 * k] = (k64_vtx_t){ x, y, CHALF * CU, 0, rgb[0], rgb[1], rgb[2], 255, 0, 0 };
+      b->rim[2 * k + 1] = (k64_vtx_t){ x, y, -CHALF * CU, 0, rgb[0], rgb[1], rgb[2], 255, 0, 0 };
+    }
+    lt.ax = (lfx_axes_t){ col(&tv, 0, 1.f), col(&tv, 1, -1.f), col(&tv, 2, 1.f) };
+    lt.l = k64_vec3_normalize(k64_mat4_mul_dir(&view, k64_vec3_sub(lp, (k64_vec3_t){ 0.f, 0.2f, 0.4f })));
+    lt.amb = 0.12f + 0.3f * flash;
+    lfx_light(b->tlut[P_TITLE], b->tlut[P_TSPEC], &lt);
+    lt.ax = (lfx_axes_t){ col(&view, 0, 1.f), col(&view, 2, 1.f), col(&view, 1, 1.f) };
+    lt.l = k64_vec3_normalize(k64_mat4_mul_dir(&view, (k64_vec3_t){ lp.x, lp.y, lp.z - 0.5f }));
+    lt.amb = 0.05f; lt.dif = 0.6f; lt.env = 0.3f;
+    lfx_light(b->tlut[P_FLOOR], NULL, &lt);
+    for (u32 k = 0; k < FN * FN; k++) {                        // light pool; alpha: how matt the floor is
+      float dx = fx[k % FN] - lp.x, dz = fz[k / FN] - lp.z, d2 = dx * dx + dz * dz, far = lfx_sat((3.f - fz[k / FN]) / 14.f);
+      u8 c = (u8)(255.f * lfx_sat(1.1f / (1.f + 0.42f * d2) + 0.35f * flash) * (1.f - far));
+      b->floor[k].r = b->floor[k].g = b->floor[k].b = c;
+      b->floor[k].a = (u8)(166.f - 60.f * far);
+    }
+    for (u32 k = 0; k < 12; k++) {                             // rays from behind the coin
+      float a = k * (K64_PI / 6.f) + t * 0.22f, w = 0.10f + 0.05f * k64_sinf(k * 2.4f + t * 1.3f);
+      float al = (0.16f + 0.10f * k64_sinf(k * 1.7f + t * 2.1f)) * e + 0.4f * flash;
+      k64_vtx_t *v = &b->ray[k * 3];
+      v[0] = (k64_vtx_t){ 0, (s16)(cp.y * FU), (s16)(-0.8f * FU), 0, 150, 190, 255, (u8)(255.f * lfx_sat(al)), 0, 0 };
+      for (u32 q = 0; q < 2; q++) {
+        float aa = a + (q ? w : -w);
+        v[1 + q] = (k64_vtx_t){ (s16)(3.6f * FU * k64_cosf(aa)), (s16)((cp.y + 3.6f * k64_sinf(aa)) * FU), (s16)(-0.8f * FU), 0,
+                                60, 110, 255, 0, 0, 0 };
       }
     }
-    k64_weather_update(&wx, dt, eye);
-    wx.cur.overcast = lerpf(1.f, 0.3f, clear);
-    wx.cur.rain = lerpf(0.85f, 0.f, smooth((t - 6.6f) / 1.2f));
-    wx.cur.storm = 0;
-    wx.cur.flash = flash;
-    wx.cur.fog = lerpf(0.25f, 0.f, clear);
-    k64_sky_update(&sky, HOURS, &wx.cur);
 
-    // ---- lights (world): sun (key), sky fill, the lightning from the bolt's direction
-    k64_vec3_t key = ROT(sky.key_dir), fill = ROT(sky.fill_dir);
-    k64_vec3_t bl = V3(0.3f, 1.f, -0.4f);
-    for (u32 i = 0; i < NBOLT; i++)
-      if (bolt_made[i] && flash_of(&bolts[i], t) > 0)
-        bl = k64_vec3_normalize(V3(bolt_pt[i][0].x - at.x, 25.f, bolt_pt[i][0].z - at.z));
-    // the storm keeps the canyon dim and blue; the sun gets through as the clouds part
-    float lk = 0.35f + 0.65f * clear, dim = lerpf(0.42f, 1.f, clear);
-    k64_kgfx_light_t lt[3] = {
-      { key, mix8(0, sky.key[0], lk), mix8(0, sky.key[1], lk), mix8(0, sky.key[2], lk) },
-      { fill, mix8(0, mix8(sky.fill[0], 90, 0.4f), dim), mix8(0, mix8(sky.fill[1], 100, 0.4f), dim),
-        mix8(0, mix8(sky.fill[2], 140, 0.4f), dim) },
-      { bl, mix8(0, 235, flash), mix8(0, 240, flash), mix8(0, 255, flash) },
-    };
-    u8 ar = mix8(sky.amb[0] * lerpf(0.5f, 1.f, clear), 200, flash * 0.3f),
-       ag = mix8(sky.amb[1] * lerpf(0.55f, 1.f, clear), 205, flash * 0.3f),
-       ab = mix8(sky.amb[2] * lerpf(0.7f, 1.f, clear), 230, flash * 0.3f);
-    // before the world fades in, a lightning flash shows it for an instant
-    world = maxf(world, flash * 0.9f);
-
-    // ---- camera
-    k64_mat4_t proj, view;
-    k64_mat4_perspective(&proj, fr->fov * (K64_PI / 180.f), (float)W / H, NEAR, FAR);
-    k64_mat4_lookat(&view, eye, at, V3(0, 1, 0));
-    k64_mat4_mul(&viewproj, &proj, &view);
-    k64_mat4_t vpcs = viewproj;
-    scale_all(&vpcs, CS);
-
-    // ---- the frame's buffers: the previous list is done (we wait every frame)
-    k64_mat4_t wm;
-    model_world(&wm, V3(0, 0, 0), k64_quat_identity(), V3(1, 1, 1), upm_set);
-    k64_model_prepare(&set, &vpcs, &wm, lt, 3, ar, ag, ab);
-    // the title rises out of the ground
-    model_world(&wm, V3(0, -0.75f * (1 - fr->env[E_TITLE]), 0), k64_quat_identity(), V3(1, 1, 1), upm_title);
-    k64_model_prepare(&title, &vpcs, &wm, lt, 3, ar, ag, ab);
-    u32 ci = (u32)fr->clip;
-    k64_model_pose_clip(&bird, (u32)clip_of[ci < 8 ? ci : 0], fr->cf);
-    float bs = tr->bird_scale, inf = maxf(fr->env[E_INFLATE], 0.04f);
-    k64_quat_t bq = { fr->q[1], fr->q[2], fr->q[3], fr->q[0] };
-    model_world(&wm, V3(fr->p[0], fr->p[1], fr->p[2]), bq, V3(bs, bs, bs * inf), upm_bird);
-    k64_model_prepare(&bird, &vpcs, &wm, lt, 3, ar, ag, ab);
-
-    // sky around the eye, turned onto the track's sun; glows and rain in world metres x UNIT
-    k64_mat4_t skym, worldm;
-    place(&skym, &viewproj, eye, yc, ys, 1.f / UNIT);
-    k64_mtx_to_fixed(&mtx_sky, &skym);
-    k64_sky_stars_scale(&sky, &skym, &vp);
-    place(&worldm, &viewproj, V3(0, 0, 0), 1, 0, 1.f / UNIT);
-    k64_mtx_to_fixed(&mtx_world, &worldm);
-    k64_dcache_writeback(&mtx_sky, sizeof mtx_sky);
-    k64_dcache_writeback(&mtx_world, sizeof mtx_world);
-
-    k64_glow_batch_clear(&glows);
-    k64_glow_batch_clear(&bolt_glows);
-    k64_glow_batch_clear(&bolt_over);
-    bool any_over = false;
-    for (u32 i = 0; i < NBOLT; i++) {
-      float fl = flash_of(&bolts[i], t);
-      k64_glow_batch_t *bb = bolts[i].over ? &bolt_over : &bolt_glows;
-      if (!bolt_made[i] || fl <= 0.01f) continue;
-      any_over |= bolts[i].over;
-      for (u32 k = 0; k + 1 < BOLT_PTS; k++) {
-        // a chain of soft dots close enough to merge into one jagged line (~10 px wide)
-        k64_vec3_t a = bolt_pt[i][k], b = bolt_pt[i][k + 1];
-        for (u32 j = 0; j < 5; j++) {
-          float s = (float)j / 5;
-          k64_glow_add(bb, &glow, V3(lerpf(a.x, b.x, s), lerpf(a.y, b.y, s), lerpf(a.z, b.z, s)), 2.6f,
-                       rgba(0.9f, 0.93f, 1.f, fl), K64_GLOW_SOFT);
-        }
-      }
-      k64_glow_add(bb, &glow, bolt_pt[i][0], 22.f, rgba(0.6f, 0.65f, 0.8f, fl * 0.6f), K64_GLOW_SOFT);
+    k64_vec3_t cs = { W / 2, H / 2, 0 }, ls = { -99, -99, 0 };
+    k64_project(&cs, &vpm, cp, 0, 0, W, H);
+    int seen = k64_project(&ls, &vpm, lp, 0, 0, W, H);
+    float near = lfx_sat(1.7f - 0.16f * k64_vec3_len(k64_vec3_sub(eye, lp)));
+    bool behind = lp.z < 0.f;
+    u64 *sp = b->sprites;                                      // before the scene: halo (and the light, if behind)
+    sp = lfx_sprite_mode(sp, glow);
+    sp = lfx_sprite(sp, W, H, 0, cs.x, cs.y, 420.f, HALO, 0.75f + 0.25f * flash);
+#define LIGHT_SPRITES if (seen) { \
+      sp = lfx_sprite(sp, W, H, 0, ls.x, ls.y, 110.f * near, GLOW, 0.45f); \
+      sp = lfx_sprite(sp, W, H, 0, ls.x, ls.y, 26.f * near, SPEC, 0.95f); \
+      sp = lfx_sprite(sp, W, H, 1, ls.x, ls.y, 74.f * near, SPEC, 0.8f); }
+    if (behind) LIGHT_SPRITES
+    u32 n1 = (u32)(sp - b->sprites);
+    u64 *s2 = sp;                                              // after it: light, flash, glints
+    sp = lfx_sprite_mode(sp, glow);
+    if (!behind) LIGHT_SPRITES
+    if (flash > 0.f) {
+      sp = lfx_sprite(sp, W, H, 0, cs.x, cs.y, 330.f, GLOW, 0.6f * flash);
+      sp = lfx_sprite(sp, W, H, 1, cs.x + 26.f, cs.y - 34.f, 40.f + 210.f * flash, SPEC, lfx_sat(flash * 1.6f));
     }
-    // landing dust: a ring of soft puffs spreading from the bird's feet
-    float dust_t = t - 7.62f;
-    if (dust_t > 0 && dust_t < 0.8f) {
-      float r = 0.2f + dust_t * 0.9f, a = (1 - dust_t / 0.8f) * 0.45f;
-      for (int k = 0; k < 10; k++) {
-        float ang = k * (2 * K64_PI / 10);
-        k64_glow_add(&glows, &glow, V3(tr->rest[0] + r * k64_cosf(ang), tr->rest[1] - 0.18f, tr->rest[2] + r * k64_sinf(ang)),
-                     0.18f + dust_t * 0.2f, rgba(0.7f, 0.62f, 0.5f, a), K64_GLOW_SOFT);
-      }
-    }
-    // a glint runs along the title once it is up
-    float sw = fr->env[E_SWEEP];
-    if (sw > 0 && sw < 1)
-      k64_glow_add(&glows, &glow, V3(lerpf(-1.35f, 1.35f, sw), 0.40f, 1.32f), 0.22f,
-                   rgba(1.f, 0.95f, 0.8f, k64_sinf(sw * K64_PI)), K64_GLOW_STAR);
-
-    // fog: the storm haze; before the world is lit, everything is fogged into the dark
-    int f0, f1;
-    k64_weather_fog(&wx, 16.f, 60.f, &f0, &f1);
-    float fs = (float)f0 * world, fe = maxf((float)f1 * world, 0.6f);
-    u8 fogc[3];
-    for (int k = 0; k < 3; k++) fogc[k] = mix8(BG[k], sky.fog[k], world);
-    u32 silc = (u32)SIL[0] << 24 | (u32)SIL[1] << 16 | (u32)SIL[2] << 8 | mix8(0, 255, fr->env[E_FLAT]);
-    veil_cmds(veil_bg, (u32)BG[0] << 24 | (u32)BG[1] << 16 | (u32)BG[2] << 8 | mix8(255, 0, world), silc);
-    veil_cmds(veil_fade, mix8(255, 0, fade), silc);
-    k64_dcache_writeback(veil_bg, sizeof veil_bg);
-    k64_dcache_writeback(veil_fade, sizeof veil_fade);
-
-    const k64_surface_t *fb = k64_display_acquire();
-    k64_rdp_attach(K64_FMT_RGBA, K64_SIZ_16, fb->width, fb->height, fb->pixels, zbuf);
-    k64_rdp_clear(k64_rgba16(BG[0], BG[1], BG[2], 255) * 0x10001u, true);
-    k64_rdp_set_fog_color((u32)fogc[0] << 24 | (u32)fogc[1] << 16 | (u32)fogc[2] << 8 | 0xFF);
-    k64_rdp_set_prim_color(silc);
+    float gl = (hit - 0.9f) / 1.1f;                            // a glint runs along the title
+    if (gl > 0.f && gl < 1.f)
+      sp = lfx_sprite(sp, W, H, 1, 62.f + 196.f * gl, 178.f, 46.f * k64_sinf(gl * K64_PI), SPEC, 0.9f);
+    u32 n2 = (u32)(sp - s2);
+    K64_ASSERT((u32)(sp - b->sprites) <= K64_ARRAY_LEN(b->sprites));
+    b->veil[3] = k64_rdpc_prim_color((u32)(255.f * (1.f - fade)), 0, 0);
 
     k64_kgfx_list_t l;
-    k64_kgfx_begin(&l, list_buf, K64_ARRAY_LEN(list_buf));
-    k64_kgfx_viewport(&l, &vp);
-    if (world > 0.01f) {
-      k64_kgfx_mtx(&l, &mtx_sky);
-      k64_sky_draw(&l, &sky);
+    k64_kgfx_begin(&l, b->list, K64_ARRAY_LEN(b->list));
+    k64_kgfx_rdp(&l, b->sprites, n1 * 8);
+    k64_kgfx_viewport(&l, &b->vp);
+    k64_kgfx_mtx(&l, &b->mtx[M_WORLD]);
+    k64_kgfx_rdp8(&l, b->rays, 24);
+    k64_kgfx_geommode(&l, K64_TRI_SHADE, 0, 0);
+    for (u32 k = 0; k < 36; k += 18) {
+      k64_kgfx_vtx(&l, &b->ray[k], 18, 0);
+      for (u32 q = 0; q < 18; q += 6) k64_kgfx_tri2(&l, q, q + 1, q + 2, q + 3, q + 4, q + 5);
     }
-    if (world < 0.99f) k64_kgfx_rdp(&l, veil_bg, sizeof veil_bg);
-    // the bolts: over the (veiled) sky, so the first strike shows in the dark; the rock drawn
-    // next covers their lower part
-    k64_kgfx_mtx(&l, &mtx_world);
-    k64_glow_draw(&l, &glow_a, &bolt_glows, &worldm, &vp, false);
-    k64_kgfx_viewport(&l, &vp_u);
-    k64_kgfx_fog(&l, (s32)(fs * CS), (s32)(fe * CS));
-    k64_model_draw_mats(&l, &set, 0);
-    k64_model_draw_mats(&l, &title, 0);
-    k64_kgfx_fog_off(&l);
-    if (any_over) {                           // a strike seen through the haze, over the rock
-      k64_kgfx_viewport(&l, &vp);
-      k64_kgfx_mtx(&l, &mtx_world);
-      k64_glow_draw(&l, &glow_a, &bolt_over, &worldm, &vp, false);
-      k64_kgfx_viewport(&l, &vp_u);
+    for (u32 pass = 0; pass < 2; pass++) {                     // the mirror image, the floor, the objects
+      bool mir = pass == 0;
+      if (!mir) {
+        k64_kgfx_mtx(&l, &b->mtx[M_WORLD]);
+        k64_kgfx_rdp8(&l, &b->pass[P_FLOOR], sizeof(pass_t));
+        k64_kgfx_rdp8(&l, fl, 48);
+        k64_kgfx_geommode(&l, K64_TRI_SHADE | K64_TRI_TEX, 0, 0);
+        for (u32 j = 0; j + 1 < FN; j++) {
+          k64_kgfx_vtx(&l, &b->floor[j * FN], 2 * FN, 0);
+          for (u32 i = 0; i + 1 < FN; i++) k64_kgfx_tri2(&l, i, i + 1, i + FN + 1, i, i + FN + 1, i + FN);
+        }
+      }
+      k64_kgfx_mtx(&l, &b->mtx[mir ? M_COIN_R : M_COIN]);
+      k64_kgfx_rdp8(&l, b->shade, 24);
+      k64_kgfx_geommode(&l, K64_TRI_SHADE, 0, mir ? K64_KGFX_CULL_FRONT : K64_KGFX_CULL_BACK);
+      for (u32 k = 0; k < RIM; k += 12) {
+        k64_kgfx_vtx(&l, &b->rim[2 * k], 26, 0);
+        for (u32 q = 0; q < 24; q += 2) k64_kgfx_tri2(&l, q, q + 1, q + 3, q, q + 3, q + 2);
+      }
+      k64_kgfx_geommode(&l, K64_TRI_SHADE | K64_TRI_TEX, 0, 0);
+      k64_kgfx_rdp8(&l, b->setup, 32);
+      k64_kgfx_vtx(&l, b->face[back], 15, 0);
+      draw_map(&l, &b->pass[P_ENAMEL], &enamel);
+      draw_map(&l, &b->pass[P_GOLD], &gold[back]);
+      draw_map(&l, &b->pass[P_SPEC], &gold[back]);
+      if (up > 0.f) {
+        k64_kgfx_mtx(&l, &b->mtx[mir ? M_TITLE_R : M_TITLE]);
+        k64_kgfx_vtx(&l, b->title, 10, 0);
+        draw_map(&l, &b->pass[P_TITLE], &title);
+        draw_map(&l, &b->pass[P_TSPEC], &title);
+      }
     }
-    k64_model_draw_mats(&l, &bird, 0);
-    k64_kgfx_viewport(&l, &vp);
-    k64_kgfx_mtx(&l, &mtx_world);
-    if (world > 0.01f) k64_weather_draw(&l, &wx, &glow, &worldm, &vp);
-    k64_glow_draw(&l, &glow, &glows, &worldm, &vp, true);
-    if (fade < 0.999f) k64_kgfx_rdp(&l, veil_fade, sizeof veil_fade);
+    k64_kgfx_rdp(&l, s2, n2 * 8);
+    if (fade < 0.999f) k64_kgfx_rdp8(&l, b->veil, 40);
     k64_kgfx_end(&l);
-    k64_kgfx_run(&l);
-    u32 st = k64_kgfx_wait();
-    if (st) k64_printf("[logo] kgfx status %x\n", st);
-    k64_rmode_forget();
-    k64_tex_tmem_forget();
-    k64_flare_draw(&flare, &glow, world * (1 - wx.cur.overcast) * fade, W, H);
-    k64_tex_tmem_forget();
-    k64_rmode_forget();
-
-    float master = fade;
-    audio_fill(wx.cur.rain, lerpf(0.9f, 0.35f, clear), master);
+    k64_dcache_writeback(b, sizeof *b);
     k64_pad_poll_end();
-    k64_rdp_wait_idle();
-    k64_display_show(fb);
-    // the depth just drawn tells the flare whether the sun is hidden
-    k64_flare_update(&flare, &viewproj, ROT(sky.sun), have_prev ? zbuf : 0, W, H, dt);
-    have_prev = true;
-    if (skip_at < 0 && (k64_pads[0].pressed & (K64_PAD_START | K64_PAD_A | K64_PAD_B))) skip_at = t;
+    cpu += k64_count() - now;
+    if (shown) finish(shown);                                  // the previous frame, drawn meanwhile
+    shown = k64_display_acquire();
+    k64_rdp_attach(K64_FMT_RGBA, K64_SIZ_16, shown->width, shown->height, shown->pixels, NULL);
+    k64_rdp_clear(k64_rgba16(0, 0, 8, 255) * 0x10001u, false);
+    k64_kgfx_run(&l);
+    frames++;
+    if (skip_at < 0.f && (k64_pads[0].pressed & (K64_PAD_START | K64_PAD_A | K64_PAD_B))) skip_at = t;
   }
-#undef ROT
+  if (shown) finish(shown);
+  if (!frames) frames = 1;
+  k64_debugf("[logo3d] %u frames, cpu avg %u us, list overflow %u\n", (unsigned)frames,
+             (unsigned)(K64_US(cpu) / frames), (unsigned)k64_kgfx_overflow_count());
   k64_rdp_wait_idle();
   k64_audio_stop();
-  // forget the TMEM textures and RDP modes (the next user sets its own), then give the zones back
   k64_tex_tmem_forget();
   k64_rmode_forget();
   k64_mem_init();

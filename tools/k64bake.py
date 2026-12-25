@@ -234,7 +234,7 @@ def tex_blob(im, fmt, src='texture', mips=False, _ci=None, _level=False):
             idx = {c: i for i, c in enumerate(cols)}
             q.putdata([idx[c] for c in _pixels(rgb)])
         else:
-            q = rgb.quantize(colors=ncol - (1 if has_alpha else 0), method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+            q = rgb.quantize(colors=ncol - (1 if has_alpha else 0), method=Image.Quantize.MEDIANCUT, kmeans=3, dither=Image.Dither.NONE)
         if not _level:
             pal = q.getpalette()[: 3 * (ncol - (1 if has_alpha else 0))]
             qi = q.load()

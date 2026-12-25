@@ -753,9 +753,14 @@ void k64_world_draw(k64_world_t *w, k64_kgfx_list_t *l) {
   const u32 nord = h->nmats + w->nbase;
   const struct k64_world_dl *dl = draw_list(w);
   // the drawn draws of one material, index | level << 14 (draws < 16384: k64_world_load / load_rom refuse more)
-  if (!w->dsel) w->dsel = k64_malloc(h->ndraws * sizeof(u16));
+  // followed by the sector of every draw, packed: a world without draw PVS tests the sector of all of them each frame, and
+  // the 8-byte records of a big one (14 KB in the engine's city) sweep the whole data cache
+  if (!w->dsel) {
+    if (!(w->dsel = k64_malloc(2 * h->ndraws * sizeof(u16)))) return;
+    for (u32 k = 0; k < h->ndraws; k++) w->dsel[h->ndraws + k] = w->draws[k].sector;
+  }
   u16 *sel = w->dsel;
-  if (!sel) return;
+  const u16 *dsec = sel + h->ndraws;
   const u16 *near = near_order(w);
   for (u32 pi = 0; pi < 2 * nord; pi++) {
     u32 j = pi < nord ? pi : pi - nord, i = j < w->nbase ? w->base[j] : j - w->nbase;
@@ -787,6 +792,12 @@ void k64_world_draw(k64_world_t *w, k64_kgfx_list_t *l) {
       u32 di, sec;
       if (dq) { di = dq[k] & 0xFFFF; sec = dq[k] >> 16; }
       else {
+        const u16 *ds = dsec + mt->first_draw;
+        if (!drow) {
+          const u8 *vis = w->vis;
+          while (k < nq && !vis[ds[k]]) k++;
+          if (k == nq) break;
+        }
         di = mt->first_draw + k;
         if (drow) {                       // draw PVS of the eye sector first: a zero byte skips up to 8 draws at once
           u32 bits = drow[di >> 3];
@@ -798,7 +809,7 @@ void k64_world_draw(k64_world_t *w, k64_kgfx_list_t *l) {
           }
           if (!(bits & (0x80 >> (di & 7)))) continue;
         }
-        sec = w->draws[di].sector;
+        sec = ds[k];
       }
       if (!w->vis[sec]) continue;
       if (w->dbox) {

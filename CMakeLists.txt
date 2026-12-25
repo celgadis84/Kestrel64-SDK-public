@@ -130,40 +130,14 @@ set_property(GLOBAL PROPERTY K64_MIXER_VOICES_STD ${mixv})
 # crt0 is linked as an object (not from the archive) so _start is always present.
 add_library(k64_crt0 OBJECT src/boot/crt0.S)
 
-# Boot logo, linked into every ROM by k64_add_rom (per ROM: NO_LOGO), docs/LOGO.md.
-# 2D (default): k2d showcase, data from tools/k64logo.py c2d (src/logo/logo2d_data.h, committed).
-# 3D (per ROM LOGO3D, or K64_LOGO_3D): a scene authored in Blender (src/logo/blender/*.py ->
-# src/logo/assets/*.glb + track.json, committed); the models are baked here and kept in ROM
-# (.rom), DMA'd to RAM only while the logo plays.
+# Boot logo, linked into every ROM by k64_add_rom (per ROM: NO_LOGO), docs/LOGO.md. No assets:
+# both are code plus src/logo/logo2d_data.h (outline and title glyphs, from tools/k64logo.py c2d).
+# 2D (default): RDP only. 3D (per ROM LOGO3D, or K64_LOGO_3D): kgfx.
 option(K64_LOGO "Play the Kestrel64 boot logo before main() in every ROM" ON)
 option(K64_LOGO_3D "Boot logo: the 3D scene instead of the 2D one in every ROM" OFF)
-add_library(k64_logo2d OBJECT src/logo/logo2d.c)
+add_library(k64_logo2d OBJECT src/logo/logo2d.c src/logo/logo_fx.c)
 target_link_libraries(k64_logo2d PRIVATE k64)
-set(_lg ${CMAKE_CURRENT_SOURCE_DIR}/src/logo)
-set(_lo ${CMAKE_CURRENT_BINARY_DIR}/logo)
-set(_lpairs "")
-set(_ldeps "")
-foreach(_m bird=kestrel set=set title=title)
-  string(REPLACE "=" ";" _mp ${_m})
-  list(GET _mp 0 _n)
-  list(GET _mp 1 _g)
-  add_custom_command(OUTPUT ${_lo}/${_n}.k64m
-    COMMAND ${K64_PYTHON} ${K64_SDK_DIR}/tools/k64bake.py model ${_lg}/assets/${_g}.glb ${_lo}/${_n}.k64m
-            --materials --mat-fmt default=ci4
-    DEPENDS ${_lg}/assets/${_g}.glb ${K64_SDK_DIR}/tools/k64bake.py ${K64_SDK_DIR}/tools/k64model.py VERBATIM)
-  list(APPEND _lpairs logo_${_n}=${_lo}/${_n}.k64m)
-  list(APPEND _ldeps ${_lo}/${_n}.k64m)
-endforeach()
-add_custom_command(OUTPUT ${_lo}/track.bin
-  COMMAND ${K64_PYTHON} ${_lg}/blender/track2bin.py ${_lg}/assets/track.json ${_lo}/track.bin
-  DEPENDS ${_lg}/assets/track.json ${_lg}/blender/track2bin.py VERBATIM)
-list(APPEND _lpairs logo_track=${_lo}/track.bin)
-list(APPEND _ldeps ${_lo}/track.bin)
-add_custom_command(OUTPUT ${_lo}/logo_assets.S
-  COMMAND ${K64_PYTHON} ${K64_SDK_DIR}/tools/k64bake.py embed ${_lo}/logo_assets.S --section rom ${_lpairs}
-  DEPENDS ${_ldeps} ${K64_SDK_DIR}/tools/k64bake.py VERBATIM)
-set_source_files_properties(${_lo}/logo_assets.S PROPERTIES OBJECT_DEPENDS "${_ldeps}")
-add_library(k64_logo3d OBJECT src/logo/logo3d.c ${_lo}/logo_assets.S)
+add_library(k64_logo3d OBJECT src/logo/logo3d.c src/logo/logo_fx.c)
 target_link_libraries(k64_logo3d PRIVATE k64)
 
 include(cmake/k64.cmake)

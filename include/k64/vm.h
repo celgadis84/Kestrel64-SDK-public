@@ -109,7 +109,8 @@ void k64_vm_data_pin(u32 va, u32 len, bool pin);
 // Evicts ahead: while fewer than `want` frames are free, one unit leaves (at most one per call),
 // so later faults take a free frame without paying the eviction. Call once per frame.
 // Fault in a known working set at load time: 4 KB code units of the paged image, 8 KB data region units
-// (indices past the end are ignored).
+// (indices past the end are ignored). The set stays: its code units are not replaced and its data
+// units are evicted last, until the next preload or k64_vm_remove.
 void k64_vm_preload(const u16 *code, u32 ncode, const u16 *data, u32 ndata);
 void k64_vm_data_reserve(u32 want);
 // Makes the 8 KiB unit at va (unit aligned) hold the ROM bytes at PI address cart (odd too),

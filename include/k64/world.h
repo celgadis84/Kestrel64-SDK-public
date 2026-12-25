@@ -139,7 +139,7 @@ typedef struct {
   bool sort_near;                         // opaque materials nearest first, by where they were at the last draw: what the near
                                           // ones hide fails Z and is not written (RDP); the picture is the same. Default off
   float *mkey;                            // sort_near scratch: per material its distance key, then the order (u16)
-  u16 *dsel;                              // k64_world_draw scratch: the drawn draws of one material
+  u16 *dsel;                              // k64_world_draw: scratch (the drawn draws of one material), then the sector of every draw
   float *spl;                             // per sector (DBOX): its frustum planes and the eye in box units at the last view (28 floats)
 } k64_world_t;
 

@@ -70,3 +70,7 @@ Demo 82, 18788 triangles, 144 sectors of 50 units, 899 KB, kestrel64:
 
 The grid is coarse for this scene, so the table saves little here; most of the saving comes
 from the frustum test. It pays off more with walls and buildings than with rolling terrain.
+
+Without a draw PVS the draw pass tests the sector of every draw each frame. It reads them from a packed u16 table built on
+the first draw (2 bytes per draw of heap), not from the 8-byte records. Engine `city` (about 1750 draws, 8 KB data cache,
+kestrel64 with KESTREL_CACHECOST=1): 180 k -> 150 k data misses in `k64_world_draw` over 120 fields, frame CPU 7.66 -> 7.29 ms.

@@ -6,12 +6,18 @@ it (short fade out). When it returns, every memory zone is reset and the AI is s
 
 | | 2D (default) | 3D |
 |---|---|---|
-| What | the bird silhouette is rasterized into 32 x 32 tiles that fly in from off screen and assemble over a starfield; a flash, a sparkle burst, a glint along the bird, the title letters scale in | a stormy canyon at dusk: lightning and thunder, the bird turns from the flat silhouette into the textured 3D model, flies a loop through stone arches in the rain, lands, the title rises |
-| Length | ~5.3 s | ~7.5 s |
-| ROM | ~16 KB (code + data, no assets) | ~0.18 MB of baked models + track, plus kgfx / model code |
-| Shows | the k2d microcode ([K2D.md](K2D.md)): blit lists (FILL, CI8 tiles in COPY and XLU) and sprite batches (additive, tinted, palette, scaled) | kgfx: skinned model, fog, sky, glows, weather |
-| Source | `src/logo/logo2d.c`, data `src/logo/logo2d_data.h` | `src/logo/logo3d.c`, `src/logo/blender/`, `src/logo/assets/` |
+| What | an enamel plate with the bird and the title in raised gold; a light flies over it, hits, and sweeps the relief | a gold and enamel coin (bird / "64") spins down onto a polished floor that mirrors it, a light orbits it, the title folds up in front |
+| Length | 4.7 s | 5.6 s |
+| Code + data | ~21 KB | ~29 KB |
+| Assets | none | none |
+| Made at boot | 0.48 s | 0.21 s |
+| Shows | RDP only: per-pixel relief lighting, light map, moving shadow, highlights | the same relief on turning objects, with a reflected environment; mirror, bump-mapped floor, rays, vertex lighting (kgfx) |
+| Source | `src/logo/logo2d.c` | `src/logo/logo3d.c` |
 | Demo | `demos/00_boot_logo_2d` | `demos/00_boot_logo_3d` |
+
+Both share `src/logo/logo_fx.c` (relief, lighting, sprites, sound) and `src/logo/logo2d_data.h`
+(bird outline and title glyphs). Sizes are text + data of the objects; the figures were taken in
+kestrel64, not on a console.
 
 ## Choosing
 
@@ -24,25 +30,42 @@ skips it. `src/logo/boot2d.c` / `boot3d.c` define it as `k64_logo2d_play` /
 `k64_logo3d_play` (both in `include/k64/logo.h`); the object libraries `k64_logo2d` and
 `k64_logo3d` hold the players, which the demos call directly.
 
+## Per-pixel relief on the RDP
+
+The RDP has no normal maps. Here a CI8 texel is not a colour but the **index of a normal**: an
+octahedral grid of 15 x 13 directions, plus an outline row (8 directions x 2 coverages) and a
+transparent index. The TLUT (IA16) holds the lighting of each normal, and the CPU rewrites those
+256 entries every frame (`lfx_light`):
+
+- intensity = ambient + diffuse (N.L) + a small procedural studio looked up with the reflected
+  view vector (environment mapping); alpha = coverage
+- a second TLUT has the highlight, drawn as another pass over the same texels
+
+So every pixel gets diffuse, highlight and reflection from its own normal for the price of a
+palette load. The combiner turns the tone into metal or enamel (ENV -> PRIM ramp). For an object
+that turns (3D) the normals are taken to view space with its axes, so one palette serves one pose.
+
+The relief itself is computed at boot: the outline is rasterized to a coverage map, embossed (a
+rounded profile from a blurred height), and the gradient of the height becomes the normal index,
+with an ordered dither between neighbours.
+
 ## 2D: how a frame is drawn
 
-All the drawing is k2d, no kgfx task:
+Ready-made RDP lists: the plate (relief x a CI4 light map in the second tile: the light's
+position is a palette too), the shadow of the gold (moves away from the light), the gold, its
+highlight, then glow and star rectangles.
 
-1. **background** — a blit list of one `FILLCOLOR` + `FILL` record per row: a vertical
-   gradient with a glow band, 2 x 2 ordered dither in the fill colour pair.
-2. **stars** — a sprite batch (16 x 8 RGBA16 atlas made at boot), additive, `K64_SPR_COLOR`
-   palette for the twinkle, scaled by depth, drifting.
-3. **bird** — a blit list: the XLU shadow of every tile (a black TLUT, alpha from
-   PRIM_COLOR), then the tiles in COPY mode. Each tile is a few rects at 4-px granularity
-   from one TMEM load; the tiles start off screen, so the RSP's clipping is exercised. The
-   256-entry TLUT is rewritten each frame: light by diagonal, the gold outline, the glint
-   sweep, the flash, the fade.
-4. **sparkles** and **title** — two more sprite batches: a burst from the outline, then the
-   letters from the I4 glyph atlas, each scaling 3x -> 1x while its palette entry fades in.
+## 3D: how a frame is drawn
 
-The sound (a whoosh, then a chime) is synthesized on the CPU while it plays.
+One kgfx list, painter's order, no Z buffer: halo and rays, the coin and the title upside down (the
+mirror image), the floor over them (translucent, slab relief, light pool in the vertex colours),
+the coin and the title, light and glints. The coin face is 8 chunks of 64 x 32 CI8 texels, one
+TMEM load each, drawn in three passes (enamel, gold, highlight); its rim is Gouraud, lit on the CPU
+with the same function. The CPU prepares a frame while the RSP and RDP draw the previous one: 60 fps.
 
-## 2D data
+The sound of both is struck bells and a swell of noise, synthesized while it plays.
+
+## Data
 
 `tools/k64logo.py` is the single source of the outline (`SHAPE`, the label art), colours and
 title font:
@@ -50,25 +73,12 @@ title font:
     python -I tools/k64logo.py c2d src/logo/logo2d_data.h
 
 writes the outline polygon (half-pixel units), the colours and the title as an I4 atlas
-(Lato, ~1.8 KB) with the glyph and letter layout. The runtime rasterizes the polygon at boot
-(2 x 2 samples per pixel).
-
-## 3D data
-
-`src/logo/blender/kestrel.py` (bird: mesh, textures, skeleton, clips) and `scene.py` (canyon
-set, extruded title, 60 Hz flight + camera track) write `src/logo/assets/` (committed); the
-build bakes the glTFs with `k64bake.py model` and the track with `track2bin.py` and keeps
-them in ROM (`.rom`), DMA'd to the heap while the logo plays. `camcheck.py` checks the
-camera track against the set. Rain, wind and thunder are synthesized at start.
+(Lato, ~1.8 KB) with the glyph and letter layout.
 
 ## YouTube videos
 
-The label model and track of `tools/k64logo.py` render offline (numpy rasterizer, 2x
-supersampling, ffmpeg):
+The intro of the videos is the 3D boot logo itself, captured in kestrel64 with its sound; the outro is
+the same player built with a longer hold (`-DT_OUT=8.3f -DT_END=9.0f`) plus text.
 
-    python -I tools/k64logo.py video intro.mp4            # 7.5 s, 1920x1080, 60 fps
-    python -I tools/k64logo.py video outro.mp4 --outro    # 9 s, "Support Kestrel64 on Patreon"
-    python -I tools/k64logo.py still frame.png --t 4.0 [--outro]
-
-`--size WxH`, `--fps N` and `--ffmpeg PATH` change the defaults. The videos have no audio
-track.
+`tools/k64logo.py video OUT.mp4 [--outro]` and `still` still render the earlier label model offline
+(numpy, no sound).

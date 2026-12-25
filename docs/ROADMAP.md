@@ -377,8 +377,8 @@ Standalone RSP task for `k64_kgfx_sprites_t` batches (`k64/k2d.h`): eight sprite
 pass, bit-identical to `k64_2d_sprites` / kgfx SPRITES (demo 78, in the self-tests). 480
 scaled sprites: RSP 338 us vs 698 us for the kgfx overlay, CPU 324 us vs 1257 us on the CPU
 path. Rotated batches go to kgfx's SPRITES overlay (2026-11-08). Next: k64sdl blits / sprite batches on it.
-Showcase: the default 2D boot logo (docs/LOGO.md, demo 00_boot_logo_2d, ~16 KB of ROM; the
-3D logo is opt-in, LOGO3D / K64_LOGO_3D, 2026-11-08).
+Showcase: the default 2D boot logo of 2026-11-08 (in git history). Since 2026-12-25 both boot logos are
+asset-free relief lit per pixel through the TLUT (docs/LOGO.md): 2D ~21 KB, RDP only; 3D ~29 KB, kgfx.
 
 Done 2026-11-08 (docs/K2D.md "Rotated sprites", "Planes"): **rotation on the RSP** (ROT
 batches through kgfx SPRITES) and **planes** (`k64/plane.h`): SNES mode 7 affine view, Saturn
