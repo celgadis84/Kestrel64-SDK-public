@@ -61,8 +61,15 @@ ROM from `template/`, the frame loop, the cache rules, and a map of every header
 | Python 3 + `pillow` + `numpy` | host tools: RSP assembler, ROM builder, asset bakers |
 | An emulator (optional) | kestrel64 is what the helper scripts call; any accurate N64 emulator or a flashcart runs the `.z64` |
 
-On Linux the GCC driver is looked up on `PATH` (`mips64-elf-gcc`). On Windows the SDK runs GCC
-inside WSL (`tools/gccwrap.py` translates the paths) and uses MSYS2 `clang64` for the LLVM tools.
+The GCC driver is looked up on `PATH` (`mips64-elf-gcc`). On Windows a native `mips64-elf-gcc.exe` is used
+when there is one; otherwise the SDK runs GCC inside WSL (`tools/gccwrap.py` translates the paths).
+
+### Windows (native, no WSL)
+
+1. Install CMake, Ninja, LLVM and Python (`winget install Kitware.CMake Ninja-build.Ninja LLVM.LLVM Python.Python.3.13`),
+   then `pip install pillow numpy`.
+2. Unpack a Windows build of `mips64-elf` GCC, put its `bin` on `PATH` or set
+   `K64_GCC_BIN=C:/path/to/bin/mips64-elf-gcc.exe`.
 
 ### Windows (MSYS2 + WSL)
 
@@ -95,7 +102,8 @@ tools read:
 | Variable | Meaning |
 |----------|---------|
 | `K64_LLVM_DIR` | folder with `clang`, `ld.lld`, `llvm-objcopy`, `llvm-nm` when they are not on `PATH` (also a CMake `-D` variable) |
-| `K64_GCC_BIN` | GCC driver: a path on Linux/macOS, a path inside WSL on Windows (default `mips64-elf-gcc`) |
+| `K64_GCC_BIN` | GCC driver (default `mips64-elf-gcc`). On Windows a drive path (`C:/.../mips64-elf-gcc.exe`) is a native GCC, any other value a path inside WSL; with no value a native `mips64-elf-gcc` on `PATH` is used before WSL |
+| `K64_FIX4300` | CMake option, default OFF. ON = GCC `-mfix4300`, the workaround for the multiply bug of early VR4300 CPUs (slightly larger code) |
 | `K64_WSL_DISTRO` | Windows only: WSL distro that holds the GCC toolchain (default `Ubuntu`) |
 | `KESTREL_EXE` | `kestrel64.exe` (GPU build, gpuRDP) used by `tools/run_kestrel.sh`, `tools/prof_*.py`, `tools/test/*` (default: `kestrel64` on `PATH`); `KESTREL_GPURDP=0` selects SoftRDP |
 | `KESTREL_PADPY` | `prof_cpu.py --steps` only: path to the emulator's `pad.py` input script |
